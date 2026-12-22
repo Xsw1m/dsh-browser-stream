@@ -476,8 +476,11 @@ function resolveSelectorPointExpression(selector) {
   return `(() => {
     const el = document.querySelector(${JSON.stringify(selector)});
     if (!el) return null;
-    el.scrollIntoView({ block: 'center', inline: 'center' });
-    const r = el.getBoundingClientRect();
+    let r = el.getBoundingClientRect();
+    if (r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth) {
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      r = el.getBoundingClientRect();
+    }
     return {
       x: r.left + r.width / 2,
       y: r.top + r.height / 2,
@@ -491,12 +494,26 @@ function resolveSelectorPointExpression(selector) {
 function resolveTextPointExpression(text) {
   return `(() => {
     const wanted = ${JSON.stringify(text)}.trim().toLowerCase();
-    const all = Array.from(document.querySelectorAll('button,a,input[type=button],input[type=submit],[role=button],label,summary'));
-    const pick = all.find((el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase() === wanted)
-      || all.find((el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase().includes(wanted));
+    const direct = Array.from(document.querySelectorAll('button,a,input[type=button],input[type=submit],[role=button],[role=menuitem],[role=menuitemradio],[role=option],label,summary,[onclick]'));
+    const seen = new Set(direct);
+    const all = direct.slice();
+    for (const el of document.querySelectorAll('*')) {
+      if (seen.has(el) || el.tagName === 'OPTION') continue;
+      try { if (getComputedStyle(el).cursor !== 'pointer') continue; } catch { continue; }
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      all.push(el);
+      seen.add(el);
+    }
+    const labelOf = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+    const pick = all.find((el) => labelOf(el) === wanted)
+      || all.find((el) => labelOf(el).includes(wanted));
     if (!pick) return null;
-    pick.scrollIntoView({ block: 'center', inline: 'center' });
-    const r = pick.getBoundingClientRect();
+    let r = pick.getBoundingClientRect();
+    if (r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth) {
+      pick.scrollIntoView({ block: 'center', inline: 'center' });
+      r = pick.getBoundingClientRect();
+    }
     return {
       x: r.left + r.width / 2,
       y: r.top + r.height / 2,
@@ -512,8 +529,11 @@ async function resolvePoint(tabId, params) {
     const point = await evaluate(tabId, `(() => {
       const el = window.__dshActionRefs?.get(${JSON.stringify(params.ref)});
       if (!el) return null;
-      el.scrollIntoView({ block: 'center', inline: 'center' });
-      const r = el.getBoundingClientRect();
+      let r = el.getBoundingClientRect();
+      if (r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth) {
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        r = el.getBoundingClientRect();
+      }
       return {
         x: r.left + r.width / 2,
         y: r.top + r.height / 2,

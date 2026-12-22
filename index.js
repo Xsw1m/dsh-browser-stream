@@ -300,7 +300,7 @@ function makeTool({ name, description, parameters, execute, render = renderJson 
       schema: objectSchema(),
       render,
     },
-    execute: async (args, exec) => execute(args ?? {}, exec),
+    execute: async (args, exec) => jsonClone(await execute(args ?? {}, exec)),
   }
 }
 

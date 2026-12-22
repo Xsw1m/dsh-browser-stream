@@ -797,6 +797,9 @@ function stateExpression(params = {}) {
       for (const el of all) {
         if (out.length >= maxElements) break;
         if (seen.has(el) || el.tagName === 'OPTION') continue;
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'svg' || tag === 'g' || tag === 'path' || tag === 'span' || tag === 'i' || tag === 'img' || tag === 'input' || tag === 'option') continue;
+        if (el.parentElement && el.parentElement.closest(primarySel)) continue;
         let style;
         try { style = getComputedStyle(el); } catch { continue; }
         if (style.cursor !== 'pointer') continue;

@@ -44,6 +44,7 @@ browser_stream_stop { "close_tab": true }
 - Token 用于本机回环连接鉴权，不进入 Git，保存在 `.bridge-token`。
 - 插件只操作自己创建的 `DSH Stream` 标签组里的专用标签页。
 - Chrome 同一标签页只允许一个 debugger；不要在该标签页上同时使用 agy-chrome。
+- 扩展图标连接后显示绿色 `ON` 徽标，异常时显示红色 `!`，未连接显示 `OFF`。
 - 当前版本不支持 WebRTC 和音频。
 
 更新到新 commit：

@@ -27,6 +27,29 @@ function log(...args) {
   console.log('[DSH-Browser-Stream]', ...args)
 }
 
+function updateBadge() {
+  try {
+    if (!chrome.action) return
+    const open = Boolean(ws && ws.readyState === WebSocket.OPEN)
+    if (open) {
+      chrome.action.setBadgeText({ text: 'ON' })
+      chrome.action.setBadgeBackgroundColor({ color: '#16a34a' })
+      chrome.action.setTitle({ title: 'DSH Browser Stream — connected' })
+    } else if (lastError) {
+      chrome.action.setBadgeText({ text: '!' })
+      chrome.action.setBadgeBackgroundColor({ color: '#dc2626' })
+      chrome.action.setTitle({ title: `DSH Browser Stream — ${lastError}` })
+    } else {
+      chrome.action.setBadgeText({ text: 'OFF' })
+      chrome.action.setBadgeBackgroundColor({ color: '#6b7280' })
+      chrome.action.setTitle({ title: 'DSH Browser Stream — disconnected' })
+    }
+    try {
+      chrome.action.setBadgeTextColor?.({ color: '#ffffff' })
+    } catch {}
+  } catch {}
+}
+
 async function loadSettings() {
   try {
     const data = await chrome.storage.local.get(['wsUrl', 'token'])
@@ -95,6 +118,7 @@ async function connect() {
   if (!token) {
     lastError = 'No bridge token configured. Run install.sh and paste the printed token into the extension popup.'
     log(lastError)
+    updateBadge()
     scheduleReconnect()
     return
   }
@@ -105,6 +129,7 @@ async function connect() {
   } catch (error) {
     lastError = error?.message || String(error)
     log('WebSocket construct failed', lastError)
+    updateBadge()
     scheduleReconnect()
     return
   }
@@ -114,6 +139,7 @@ async function connect() {
     if (ws !== socket) return
     reconnectDelay = 500
     lastError = ''
+    updateBadge()
     log('connected', url.replace(/token=[^&]+/, 'token=***'))
     sendJson({
       type: 'hello',
@@ -143,11 +169,13 @@ async function connect() {
   }
   socket.onerror = () => {
     lastError = lastError || 'WebSocket connection error'
+    updateBadge()
   }
   socket.onclose = () => {
     if (ws === socket) {
       ws = null
       stopHeartbeat()
+      updateBadge()
       log('disconnected', lastError || '')
       scheduleReconnect()
     }
@@ -775,6 +803,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       } catch {}
       ws = null
       reconnectDelay = 500
+      updateBadge()
       connect()
       sendResponse({ ok: true })
     }, (error) => sendResponse({ ok: false, error: error?.message || String(error) }))
@@ -786,6 +815,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     } catch {}
     ws = null
     reconnectDelay = 500
+    updateBadge()
     connect()
     sendResponse({ ok: true })
     return false
@@ -793,4 +823,5 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return false
 })
 
+updateBadge()
 loadSettings().finally(() => connect())

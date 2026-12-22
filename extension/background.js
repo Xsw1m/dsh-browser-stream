@@ -350,7 +350,12 @@ async function startStream(params) {
   let attached = false
   let groupId = null
   try {
-    tab = await chrome.tabs.create({ url, active: false })
+    // Chrome may not produce compositor frames for a background tab, so make
+    // the dedicated stream tab active while it is being observed.
+    tab = await chrome.tabs.create({ url, active: true })
+    try {
+      await chrome.tabs.update(tab.id, { active: true })
+    } catch {}
     try {
       groupId = await chrome.tabs.group({ tabIds: [tab.id] })
       await chrome.tabGroups.update(groupId, { title: groupName, color: 'blue' })

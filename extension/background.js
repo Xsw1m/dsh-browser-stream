@@ -1,0 +1,794 @@
+/* global chrome */
+
+const DEFAULT_WS_URL = 'ws://127.0.0.1:17893/ws'
+try {
+  importScripts('config.local.js')
+} catch {}
+const DEFAULT_TOKEN = typeof self.DSH_BROWSER_STREAM_TOKEN === 'string'
+  ? self.DSH_BROWSER_STREAM_TOKEN
+  : ''
+
+let ws = null
+let wsUrl = DEFAULT_WS_URL
+let token = DEFAULT_TOKEN
+let reconnectTimer = null
+let reconnectDelay = 500
+let heartbeatTimer = null
+let requestChain = Promise.resolve()
+let lastError = ''
+
+/** @type {null | {tabId:number, windowId:number, groupId:number|null, seq:number, frameCount:number, startedAt:number, lastFrameAt:number, url:string, title:string}} */
+let stream = null
+const attachedTabs = new Set()
+
+function log(...args) {
+  console.log('[DSH-Browser-Stream]', ...args)
+}
+
+async function loadSettings() {
+  try {
+    const data = await chrome.storage.local.get(['wsUrl', 'token'])
+    if (typeof data.wsUrl === 'string' && data.wsUrl.trim()) wsUrl = data.wsUrl.trim()
+    if (typeof data.token === 'string' && data.token.trim()) token = data.token.trim()
+  } catch (error) {
+    log('loadSettings failed', error)
+  }
+}
+
+function safeSend(value) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false
+  try {
+    ws.send(value)
+    return true
+  } catch (error) {
+    log('send failed', error)
+    return false
+  }
+}
+
+function sendJson(obj) {
+  return safeSend(JSON.stringify(obj))
+}
+
+function sendResponse(id, ok, result, error) {
+  const payload = { type: 'response', id: String(id), ok }
+  if (ok) payload.result = result === undefined ? null : result
+  else payload.error = error || 'Unknown error'
+  sendJson(payload)
+}
+
+function sendEvent(event, extra = {}) {
+  sendJson({ type: 'event', event, ...extra, ts: Date.now() })
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return
+  const delay = reconnectDelay
+  reconnectDelay = Math.min(reconnectDelay * 2, 5000)
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    connect()
+  }, delay)
+}
+
+function startHeartbeat() {
+  stopHeartbeat()
+  heartbeatTimer = setInterval(() => {
+    if (!safeSend(JSON.stringify({ type: 'ping', ts: Date.now() }))) {
+      stopHeartbeat()
+    }
+  }, 15000)
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer)
+    heartbeatTimer = null
+  }
+}
+
+async function connect() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
+  await loadSettings()
+  if (!token) {
+    lastError = 'No bridge token configured. Run install.sh or paste the token from ~/.dsh/browser-stream-token in the extension popup.'
+    log(lastError)
+    scheduleReconnect()
+    return
+  }
+  const url = `${wsUrl}?token=${encodeURIComponent(token)}&extId=${encodeURIComponent(chrome.runtime.id)}`
+  let socket
+  try {
+    socket = new WebSocket(url)
+  } catch (error) {
+    lastError = error?.message || String(error)
+    log('WebSocket construct failed', lastError)
+    scheduleReconnect()
+    return
+  }
+  ws = socket
+  socket.binaryType = 'arraybuffer'
+  socket.onopen = () => {
+    if (ws !== socket) return
+    reconnectDelay = 500
+    lastError = ''
+    log('connected', url.replace(/token=[^&]+/, 'token=***'))
+    sendJson({
+      type: 'hello',
+      version: chrome.runtime.getManifest().version,
+      extId: chrome.runtime.id,
+      capabilities: ['screencast', 'cdp', 'actions'],
+    })
+    startHeartbeat()
+  }
+  socket.onmessage = (event) => {
+    if (ws !== socket) return
+    if (typeof event.data !== 'string') return
+    let msg
+    try {
+      msg = JSON.parse(event.data)
+    } catch {
+      return
+    }
+    if (!msg || typeof msg !== 'object') return
+    if (msg.type === 'request') {
+      enqueueRequest(msg)
+    } else if (msg.type === 'ping') {
+      sendJson({ type: 'pong', ts: Date.now() })
+    } else if (msg.type === 'welcome') {
+      log('server welcome', msg.server || '')
+    }
+  }
+  socket.onerror = () => {
+    lastError = lastError || 'WebSocket connection error'
+  }
+  socket.onclose = () => {
+    if (ws === socket) {
+      ws = null
+      stopHeartbeat()
+      log('disconnected', lastError || '')
+      scheduleReconnect()
+    }
+  }
+}
+
+function enqueueRequest(msg) {
+  const run = requestChain.then(() => handleRequest(msg.method, msg.params || {}))
+  requestChain = run.then(() => undefined, () => undefined)
+  run.then(
+    (result) => sendResponse(msg.id, true, result),
+    (error) => sendResponse(msg.id, false, null, error?.message || String(error)),
+  )
+}
+
+async function cdp(tabId, method, params = {}) {
+  return chrome.debugger.sendCommand({ tabId }, method, params)
+}
+
+async function evaluate(tabId, expression) {
+  const res = await cdp(tabId, 'Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+    userGesture: true,
+  })
+  if (res?.exceptionDetails) {
+    const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Page evaluation failed'
+    throw new Error(desc)
+  }
+  return res?.result?.value
+}
+
+async function getViewport(tabId) {
+  const raw = await evaluate(tabId, `JSON.stringify({
+    width: window.innerWidth,
+    height: window.innerHeight,
+    dpr: window.devicePixelRatio || 1,
+    scrollX: window.scrollX,
+    scrollY: window.scrollY,
+    url: location.href,
+    title: document.title
+  })`)
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw new Error('Could not read page viewport')
+  }
+}
+
+async function waitForTabComplete(tabId, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      const tab = await chrome.tabs.get(tabId)
+      if (tab.status === 'complete') return tab
+    } catch {
+      return null
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  return null
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
+  return bytes
+}
+
+function jpegDimensions(bytes) {
+  if (!bytes || bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null
+  let i = 2
+  while (i < bytes.length) {
+    if (bytes[i] !== 0xff) {
+      i += 1
+      continue
+    }
+    while (i < bytes.length && bytes[i] === 0xff) i += 1
+    if (i >= bytes.length) break
+    const marker = bytes[i]
+    i += 1
+    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) continue
+    if (i + 2 > bytes.length) break
+    const len = (bytes[i] << 8) | bytes[i + 1]
+    if ([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker)) {
+      if (i + 7 > bytes.length) break
+      return {
+        height: (bytes[i + 3] << 8) | bytes[i + 4],
+        width: (bytes[i + 5] << 8) | bytes[i + 6],
+      }
+    }
+    i += len
+  }
+  return null
+}
+
+function onScreencastFrame(tabId, params) {
+  if (!stream || stream.tabId !== tabId) return
+  stream.seq += 1
+  const seq = stream.seq
+  const ts = Date.now()
+  const sessionId = params.sessionId
+  chrome.debugger.sendCommand({ tabId }, 'Page.screencastFrameAck', { sessionId }).catch(() => {})
+
+  if (!ws || ws.readyState !== WebSocket.OPEN) return
+  if (ws.bufferedAmount > 8 * 1024 * 1024) return
+  let bytes
+  try {
+    bytes = base64ToBytes(params.data)
+  } catch {
+    return
+  }
+  const dims = jpegDimensions(bytes) || {}
+  const meta = {
+    type: 'frame',
+    tabId,
+    seq,
+    ts,
+    width: dims.width || 0,
+    height: dims.height || 0,
+    metadata: params.metadata || {},
+  }
+  const metaBytes = new TextEncoder().encode(JSON.stringify(meta))
+  const packet = new Uint8Array(4 + metaBytes.length + bytes.length)
+  new DataView(packet.buffer).setUint32(0, metaBytes.length, false)
+  packet.set(metaBytes, 4)
+  packet.set(bytes, 4 + metaBytes.length)
+  try {
+    ws.send(packet.buffer)
+  } catch (error) {
+    log('frame send failed', error)
+    return
+  }
+  stream.frameCount += 1
+  stream.lastFrameAt = ts
+}
+
+function clearStreamState() {
+  stream = null
+}
+
+async function stopStreamInternal(closeTab = false) {
+  const current = stream
+  clearStreamState()
+  if (!current) return { stopped: true, tabId: null }
+  const tabId = current.tabId
+  try {
+    await cdp(tabId, 'Page.stopScreencast')
+  } catch {}
+  try {
+    await chrome.debugger.detach({ tabId })
+  } catch {}
+  attachedTabs.delete(tabId)
+  if (closeTab) {
+    try {
+      await chrome.tabs.remove(tabId)
+    } catch {}
+  }
+  return { stopped: true, tabId, closedTab: closeTab }
+}
+
+async function startStream(params) {
+  if (stream) throw new Error('A browser stream tab is already active. Stop it before starting another.')
+  const url = typeof params.url === 'string' && params.url ? params.url : 'about:blank'
+  const groupName = typeof params.groupName === 'string' && params.groupName.trim()
+    ? params.groupName.trim().slice(0, 24)
+    : 'DSH Stream'
+
+  let tab = null
+  let attached = false
+  let groupId = null
+  try {
+    tab = await chrome.tabs.create({ url, active: false })
+    try {
+      groupId = await chrome.tabs.group({ tabIds: [tab.id] })
+      await chrome.tabGroups.update(groupId, { title: groupName, color: 'blue' })
+    } catch (error) {
+      groupId = null
+      log('tab group skipped', error?.message || error)
+    }
+
+    await chrome.debugger.attach({ tabId: tab.id }, '1.3')
+    attached = true
+    attachedTabs.add(tab.id)
+    await cdp(tab.id, 'Page.enable')
+    await cdp(tab.id, 'Runtime.enable')
+    await cdp(tab.id, 'DOM.enable')
+    await waitForTabComplete(tab.id, 10000).catch(() => null)
+
+    const info = await chrome.tabs.get(tab.id)
+    stream = {
+      tabId: tab.id,
+      windowId: info.windowId,
+      groupId,
+      seq: 0,
+      frameCount: 0,
+      startedAt: Date.now(),
+      lastFrameAt: 0,
+      url: info.url || url,
+      title: info.title || '',
+    }
+    await cdp(tab.id, 'Page.startScreencast', {
+      format: 'jpeg',
+      quality: 60,
+      maxWidth: 1024,
+      maxHeight: 1024,
+      everyNthFrame: 1,
+    })
+    return {
+      tabId: tab.id,
+      windowId: info.windowId,
+      title: info.title || '',
+      url: info.url || url,
+      groupId,
+      stream: true,
+    }
+  } catch (error) {
+    if (tab) {
+      if (attached) {
+        try {
+          await chrome.debugger.detach({ tabId: tab.id })
+        } catch {}
+        attachedTabs.delete(tab.id)
+      }
+      try {
+        await chrome.tabs.remove(tab.id)
+      } catch {}
+    }
+    clearStreamState()
+    throw error
+  }
+}
+
+function resolveSelectorPointExpression(selector) {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = el.getBoundingClientRect();
+    return {
+      x: r.left + r.width / 2,
+      y: r.top + r.height / 2,
+      tag: el.tagName.toLowerCase(),
+      text: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
+    };
+  })()`
+}
+
+function resolveTextPointExpression(text) {
+  return `(() => {
+    const wanted = ${JSON.stringify(text)}.trim().toLowerCase();
+    const all = Array.from(document.querySelectorAll('button,a,input[type=button],input[type=submit],[role=button],label,summary'));
+    const pick = all.find((el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase() === wanted)
+      || all.find((el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase().includes(wanted));
+    if (!pick) return null;
+    pick.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = pick.getBoundingClientRect();
+    return {
+      x: r.left + r.width / 2,
+      y: r.top + r.height / 2,
+      tag: pick.tagName.toLowerCase(),
+      text: (pick.innerText || pick.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
+    };
+  })()`
+}
+
+async function resolvePoint(tabId, params) {
+  if (typeof params.selector === 'string' && params.selector.length > 0) {
+    const point = await evaluate(tabId, resolveSelectorPointExpression(params.selector))
+    if (!point) throw new Error(`No element matches selector: ${params.selector}`)
+    return point
+  }
+  if (typeof params.text === 'string' && params.text.trim().length > 0) {
+    const point = await evaluate(tabId, resolveTextPointExpression(params.text))
+    if (!point) throw new Error(`No clickable element matches text: ${params.text}`)
+    return point
+  }
+  if (typeof params.x === 'number' && typeof params.y === 'number') {
+    const vp = await getViewport(tabId)
+    const iw = Number(params.imageWidth) > 0 ? Number(params.imageWidth) : vp.width
+    const ih = Number(params.imageHeight) > 0 ? Number(params.imageHeight) : vp.height
+    return {
+      x: params.x * (vp.width / iw),
+      y: params.y * (vp.height / ih),
+      tag: 'point',
+      text: '',
+    }
+  }
+  throw new Error('A target is required: selector, text, or x/y coordinates')
+}
+
+async function performClick(tabId, point, options = {}) {
+  const button = options.button || 'left'
+  const clickCount = Math.max(1, Math.min(3, Number(options.clickCount) || 1))
+  const buttons = button === 'left' ? 1 : button === 'right' ? 2 : 4
+  await cdp(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: point.x,
+    y: point.y,
+  })
+  await cdp(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mousePressed',
+    x: point.x,
+    y: point.y,
+    button,
+    buttons,
+    clickCount,
+  })
+  await cdp(tabId, 'Input.dispatchMouseEvent', {
+    type: 'mouseReleased',
+    x: point.x,
+    y: point.y,
+    button,
+    buttons: 0,
+    clickCount,
+  })
+  return {
+    x: Math.round(point.x * 100) / 100,
+    y: Math.round(point.y * 100) / 100,
+    button,
+    clickCount,
+    tag: point.tag || null,
+    text: point.text || '',
+  }
+}
+
+const KEYMAP = {
+  Enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
+  Escape: { key: 'Escape', code: 'Escape', vk: 27 },
+  Tab: { key: 'Tab', code: 'Tab', vk: 9 },
+  Backspace: { key: 'Backspace', code: 'Backspace', vk: 8 },
+  Delete: { key: 'Delete', code: 'Delete', vk: 46 },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
+  PageUp: { key: 'PageUp', code: 'PageUp', vk: 33 },
+  PageDown: { key: 'PageDown', code: 'PageDown', vk: 34 },
+  Home: { key: 'Home', code: 'Home', vk: 36 },
+  End: { key: 'End', code: 'End', vk: 35 },
+  Space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
+  ' ': { key: ' ', code: 'Space', vk: 32, text: ' ' },
+}
+
+function modifierMask(modifiers) {
+  let mask = 0
+  for (const item of Array.isArray(modifiers) ? modifiers : []) {
+    if (item === 'Alt') mask |= 1
+    else if (item === 'Control') mask |= 2
+    else if (item === 'Meta') mask |= 4
+    else if (item === 'Shift') mask |= 8
+  }
+  return mask
+}
+
+function keyDefinition(key) {
+  if (KEYMAP[key]) return KEYMAP[key]
+  if (typeof key === 'string' && key.length === 1) {
+    const upper = key.toUpperCase()
+    return {
+      key,
+      code: /[A-Za-z]/.test(key) ? `Key${upper}` : /[0-9]/.test(key) ? `Digit${key}` : key,
+      vk: upper.charCodeAt(0),
+      text: key,
+    }
+  }
+  throw new Error(`Unsupported key: ${key}`)
+}
+
+async function snapshot(tabId) {
+  const expression = `JSON.stringify((() => {
+    const sel = 'a,button,input,textarea,select,[role="button"],[role="link"],[contenteditable="true"],[onclick]';
+    const els = Array.from(document.querySelectorAll(sel));
+    const out = [];
+    const pathOf = (el) => {
+      if (el.id) return '#' + CSS.escape(el.id);
+      const parts = [];
+      let cur = el;
+      while (cur && cur.nodeType === 1 && cur !== document.body) {
+        let part = cur.tagName.toLowerCase();
+        if (typeof cur.className === 'string' && cur.className.trim()) {
+          const classes = cur.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).map((c) => CSS.escape(c));
+          if (classes.length) part += '.' + classes.join('.');
+        }
+        const parent = cur.parentElement;
+        if (parent) {
+          const sibs = Array.from(parent.children).filter((n) => n.tagName === cur.tagName);
+          if (sibs.length > 1) part += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';
+        }
+        parts.unshift(part);
+        cur = parent;
+        if (parts.length >= 5) break;
+      }
+      return parts.join(' > ');
+    };
+    for (const el of els) {
+      const r = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      if (r.width <= 0 || r.height <= 0 || style.display === 'none' || style.visibility === 'hidden') continue;
+      const text = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
+      const item = {
+        index: out.length,
+        tag: el.tagName.toLowerCase(),
+        type: el.getAttribute('type') || '',
+        text,
+        rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+        center: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) },
+        selector: pathOf(el)
+      };
+      const id = el.getAttribute('id');
+      if (id) item.id = id;
+      const name = el.getAttribute('name');
+      if (name) item.name = name;
+      const placeholder = el.getAttribute('placeholder');
+      if (placeholder) item.placeholder = placeholder;
+      const href = el.getAttribute('href');
+      if (href) item.href = href;
+      if (el.value && String(el.value).length <= 100) item.value = String(el.value);
+      out.push(item);
+      if (out.length >= 200) break;
+    }
+    return {
+      url: location.href,
+      title: document.title,
+      viewport: { width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1 },
+      elements: out
+    };
+  })())`
+  const raw = await evaluate(tabId, expression)
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw new Error('Could not build page snapshot')
+  }
+}
+
+async function handleRequest(method, params) {
+  if (method === 'ping') return { ok: true, ts: Date.now() }
+
+  if (method === 'start') return startStream(params)
+  if (method === 'stop') return stopStreamInternal(Boolean(params.closeTab))
+
+  if (!stream) throw new Error('No active stream tab. Call browser_stream_start first.')
+  const tabId = stream.tabId
+
+  if (method === 'navigate') {
+    if (typeof params.url !== 'string' || !params.url) throw new Error('url is required')
+    await cdp(tabId, 'Page.navigate', { url: params.url })
+    return { navigating: true, url: params.url, tabId }
+  }
+
+  if (method === 'capture') {
+    const res = await cdp(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 60, fromSurface: true })
+    return { tabId, base64: res.data, mimeType: 'image/jpeg' }
+  }
+
+  if (method === 'viewport') {
+    return { tabId, ...(await getViewport(tabId)) }
+  }
+
+  if (method === 'click') {
+    const point = await resolvePoint(tabId, params)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    return { tabId, ...(await performClick(tabId, point, params)) }
+  }
+
+  if (method === 'type') {
+    const text = typeof params.text === 'string' ? params.text : ''
+    if (params.selector) {
+      const expression = `(() => {
+        const el = document.querySelector(${JSON.stringify(params.selector)});
+        if (!el) return { ok: false, error: 'selector not found' };
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        el.focus();
+        if (${Boolean(params.clear)}) {
+          if (typeof el.select === 'function') el.select();
+          else if (el.isContentEditable) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+          }
+        }
+        return { ok: true, tag: el.tagName.toLowerCase() };
+      })()`
+      const focus = await evaluate(tabId, expression)
+      if (!focus?.ok) throw new Error(`No element matches selector: ${params.selector}`)
+    } else if (typeof params.x === 'number' && typeof params.y === 'number') {
+      const point = await resolvePoint(tabId, params)
+      await performClick(tabId, point, { button: 'left', clickCount: 1 })
+      if (params.clear) {
+        await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 4 })
+        await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 4 })
+      }
+    } else if (params.clear) {
+      await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 4 })
+      await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 4 })
+    }
+    await cdp(tabId, 'Input.insertText', { text })
+    return { tabId, typed: true, length: text.length }
+  }
+
+  if (method === 'key') {
+    const def = keyDefinition(params.key)
+    const modifiers = modifierMask(params.modifiers)
+    const hasCommandModifier = (modifiers & (1 | 2 | 4)) !== 0
+    const down = {
+      type: 'keyDown',
+      key: def.key,
+      code: def.code,
+      windowsVirtualKeyCode: def.vk,
+      nativeVirtualKeyCode: def.vk,
+      modifiers,
+    }
+    if (def.text !== undefined && !hasCommandModifier) {
+      down.text = def.text
+      down.unmodifiedText = def.text
+    }
+    await cdp(tabId, 'Input.dispatchKeyEvent', down)
+    await cdp(tabId, 'Input.dispatchKeyEvent', { ...down, type: 'keyUp', text: undefined, unmodifiedText: undefined })
+    return { tabId, key: params.key, modifiers: params.modifiers || [] }
+  }
+
+  if (method === 'scroll') {
+    let x
+    let y
+    if (typeof params.x === 'number' && typeof params.y === 'number') {
+      const point = await resolvePoint(tabId, params)
+      x = point.x
+      y = point.y
+    } else {
+      const vp = await getViewport(tabId)
+      x = vp.width / 2
+      y = vp.height / 2
+    }
+    const deltaX = Number.isFinite(Number(params.deltaX)) ? Number(params.deltaX) : 0
+    const deltaY = Number.isFinite(Number(params.deltaY)) ? Number(params.deltaY) : 0
+    await cdp(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x,
+      y,
+      deltaX,
+      deltaY,
+    })
+    return { tabId, x: Math.round(x), y: Math.round(y), deltaX, deltaY }
+  }
+
+  if (method === 'snapshot') {
+    return { tabId, ...(await snapshot(tabId)) }
+  }
+
+  throw new Error(`Unknown method: ${method}`)
+}
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (!stream || source.tabId !== stream.tabId) return
+  if (method === 'Page.screencastFrame') {
+    onScreencastFrame(source.tabId, params)
+  }
+})
+
+chrome.debugger.onDetach.addListener((source, reason) => {
+  attachedTabs.delete(source.tabId)
+  if (stream && stream.tabId === source.tabId) {
+    clearStreamState()
+    sendEvent('detached', { tabId: source.tabId, reason: reason || 'debugger detached' })
+  }
+})
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  attachedTabs.delete(tabId)
+  if (stream && stream.tabId === tabId) {
+    clearStreamState()
+    sendEvent('tabClosed', { tabId })
+  }
+})
+
+chrome.alarms.create('dsh-browser-stream-keepalive', { periodInMinutes: 0.5 })
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== 'dsh-browser-stream-keepalive') return
+  if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+    connect()
+  } else {
+    safeSend(JSON.stringify({ type: 'ping', ts: Date.now() }))
+  }
+})
+
+chrome.runtime.onInstalled.addListener(() => {
+  loadSettings().finally(() => connect())
+})
+chrome.runtime.onStartup.addListener(() => {
+  loadSettings().finally(() => connect())
+})
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || typeof msg !== 'object') return false
+  if (msg.type === 'get_status') {
+    sendResponse({
+      connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
+      wsUrl,
+      lastError,
+      stream: stream ? {
+        tabId: stream.tabId,
+        url: stream.url,
+        title: stream.title,
+        seq: stream.seq,
+        frameCount: stream.frameCount,
+        lastFrameAt: stream.lastFrameAt,
+      } : null,
+    })
+    return false
+  }
+  if (msg.type === 'save_settings') {
+    const next = {}
+    if (typeof msg.wsUrl === 'string' && msg.wsUrl.trim()) next.wsUrl = msg.wsUrl.trim()
+    if (typeof msg.token === 'string' && msg.token.trim()) next.token = msg.token.trim()
+    chrome.storage.local.set(next).then(() => {
+      if (next.wsUrl) wsUrl = next.wsUrl
+      if (next.token) token = next.token
+      try {
+        ws?.close()
+      } catch {}
+      ws = null
+      reconnectDelay = 500
+      connect()
+      sendResponse({ ok: true })
+    }, (error) => sendResponse({ ok: false, error: error?.message || String(error) }))
+    return true
+  }
+  if (msg.type === 'reconnect') {
+    try {
+      ws?.close()
+    } catch {}
+    ws = null
+    reconnectDelay = 500
+    connect()
+    sendResponse({ ok: true })
+    return false
+  }
+  return false
+})
+
+loadSettings().finally(() => connect())

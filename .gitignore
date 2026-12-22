@@ -1,0 +1,5 @@
+.DS_Store
+node_modules/
+extension/local-config.js
+.bridge-token
+*.log

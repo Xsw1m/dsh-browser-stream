@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Browser stream",
+    "description": "Streams a dedicated Chrome tab into DSH with live JPEG frames and low-latency CDP actions. Requires loading the companion Chrome extension from this bundle's extension folder once, then use browser_stream_start, browser_observe, browser_wait_for_change, browser_click, browser_type, and browser_snapshot in new sessions. The plugin listens only on 127.0.0.1 with a local token and never modifies other Chrome tabs."
+  }
+}

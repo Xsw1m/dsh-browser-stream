@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-browser-stream
+      name: '@local/dsh-browser-stream'
+      config:
+        host: 127.0.0.1
+        port: 17893

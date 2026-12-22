@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "浏览器实时流",
+    "description": "把专用 Chrome 标签页以实时 JPEG 帧和低延迟 CDP 操作接入 DSH。需在 Chrome 中从本插件 extension 目录加载一次配套扩展，然后在新会话里使用 browser_stream_start、browser_observe、browser_wait_for_change、browser_click、browser_type、browser_snapshot 等工具。服务只监听 127.0.0.1 并使用本地令牌鉴权，不会修改其他 Chrome 标签页。"
+  }
+}

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DSH Browser Stream</title>
+    <style>
+      body { font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 12px; width: 320px; color: #1f2937; }
+      h1 { font-size: 14px; margin: 0 0 8px; }
+      .row { margin: 8px 0; }
+      label { display: block; font-size: 11px; color: #6b7280; margin-bottom: 3px; }
+      input { width: 100%; box-sizing: border-box; padding: 5px 6px; font: inherit; border: 1px solid #d1d5db; border-radius: 4px; }
+      button { padding: 5px 10px; font: inherit; border: 1px solid #2f6fed; background: #2f6fed; color: white; border-radius: 4px; cursor: pointer; }
+      button.secondary { background: white; color: #2f6fed; }
+      #status { padding: 6px 8px; background: #f3f4f6; border-radius: 4px; margin-bottom: 8px; white-space: pre-wrap; }
+      .ok { color: #15803d; }
+      .err { color: #b91c1c; }
+    </style>
+  </head>
+  <body>
+    <h1>DSH Browser Stream</h1>
+    <div id="status">Loading…</div>
+    <div class="row">
+      <label for="wsUrl">WebSocket URL</label>
+      <input id="wsUrl" type="text" />
+    </div>
+    <div class="row">
+      <label for="token">Token</label>
+      <input id="token" type="password" placeholder="token from ~/.dsh/browser-stream-token" />
+    </div>
+    <div class="row">
+      <button id="save">Save &amp; reconnect</button>
+      <button id="reconnect" class="secondary">Reconnect</button>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

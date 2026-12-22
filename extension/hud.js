@@ -19,12 +19,7 @@
     .root.hidden { display: none !important; }
     .border {
       position: fixed; inset: 0; pointer-events: none;
-      box-shadow: inset 0 0 0 3px rgba(59, 130, 246, 0.78), inset 0 0 26px rgba(56, 189, 248, 0.26);
-      animation: dshPulse 2.6s ease-in-out infinite;
-    }
-    @keyframes dshPulse {
-      0%, 100% { box-shadow: inset 0 0 0 3px rgba(59, 130, 246, 0.72), inset 0 0 22px rgba(56, 189, 248, 0.22); }
-      50% { box-shadow: inset 0 0 0 3.5px rgba(96, 165, 250, 0.95), inset 0 0 34px rgba(56, 189, 248, 0.38); }
+      box-shadow: inset 0 0 0 3px rgba(59, 130, 246, 0.78), inset 0 0 22px rgba(56, 189, 248, 0.24);
     }
     .highlight {
       position: fixed; pointer-events: none; border: 2px solid #38bdf8; border-radius: 8px;
@@ -73,9 +68,8 @@
     }
     .dot {
       width: 8px; height: 8px; border-radius: 50%; background: #38bdf8;
-      box-shadow: 0 0 8px #38bdf8; flex-shrink: 0; animation: dshDot 1.4s ease-in-out infinite;
+      box-shadow: 0 0 8px #38bdf8; flex-shrink: 0;
     }
-    @keyframes dshDot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.8); } }
     .badge { font-weight: 700; font-size: 11px; letter-spacing: 0.4px; color: #93c5fd; flex-shrink: 0; }
     .status-text { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #f1f5f9; }
     .stop-btn {

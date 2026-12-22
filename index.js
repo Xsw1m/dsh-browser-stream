@@ -609,10 +609,34 @@ export function apply(ctx, rawConfig = {}) {
     connection.sendText(JSON.stringify({ type: 'welcome', server: 'dsh-browser-stream', ts: Date.now() }))
   }
 
+  async function captureFrameFallback() {
+    const shot = await requestExtension('capture', {}, { timeoutMs: 15000 })
+    const data = Buffer.from(shot.base64, 'base64')
+    const dims = shot.width && shot.height ? { width: shot.width, height: shot.height } : (jpegDimensions(data) || { width: 0, height: 0 })
+    const seq = (state.frame?.seq ?? 0) + 1
+    const frame = {
+      tabId: Number(shot.tabId ?? state.tabId ?? 0),
+      seq,
+      ts: Date.now(),
+      width: dims.width,
+      height: dims.height,
+      data,
+      metadata: { onDemandCapture: true },
+    }
+    state.frame = frame
+    return frame
+  }
+
   async function ensureFrame(timeoutMs = 2500, signal) {
+    if (state.streamActive && state.screencastEnabled === false) {
+      return captureFrameFallback()
+    }
     if (state.frame) return state.frame
     const result = await waitForChange({ afterSeq: 0, timeoutMs, signal })
     if (!state.frame) {
+      if (state.streamActive) {
+        return captureFrameFallback()
+      }
       throw new Error(result?.disconnected
         ? 'Chrome extension disconnected before a frame arrived'
         : 'No browser frame available yet. Call browser_stream_start first and wait for the page to render.')
@@ -765,6 +789,17 @@ export function apply(ctx, rawConfig = {}) {
         if (typeof raw.url !== 'string' || raw.url.length === 0) throw new Error('navigate requires url')
         return { method: 'navigate', params: { url: raw.url } }
       }
+      case 'handle_dialog': {
+        return {
+          method: 'handle_dialog',
+          params: {
+            accept: raw.accept !== false,
+            ...(typeof raw.prompt_text === 'string'
+              ? { promptText: raw.prompt_text }
+              : (typeof raw.promptText === 'string' ? { promptText: raw.promptText } : {})),
+          },
+        }
+      }
       default:
         throw new Error(`Unsupported action: ${action}`)
     }
@@ -881,11 +916,14 @@ export function apply(ctx, rawConfig = {}) {
 
   registerTool(makeTool({
     name: 'browser_stream_start',
-    description: 'Open a dedicated Chrome tab controlled by this plugin, attach the debugger, and start a live JPEG screencast. Use this before browser_observe.',
+    description: 'Open a dedicated Chrome tab controlled by this plugin, attach the debugger, and optionally start a live JPEG screencast (or use on-demand screenshots with screencast: false).',
     parameters: {
       properties: {
         url: { type: 'string', description: 'URL to open; defaults to about:blank.' },
         group_name: { type: 'string', description: 'Optional tab group title; defaults to DSH Stream.' },
+        screencast: { type: 'boolean', description: 'Start continuous JPEG screencast (default true). Set false for background/on-demand screenshot mode.' },
+        active: { type: 'boolean', description: 'Focus the new tab (defaults to matching screencast).' },
+        hud: { type: 'boolean', description: 'Show on-page HUD overlay (default true). Set false for 100% clean frames.' },
       },
     },
     execute: async (args) => {
@@ -893,11 +931,16 @@ export function apply(ctx, rawConfig = {}) {
       state.frameTimes = []
       state.stats = { frames: 0, droppedFrames: 0, bytes: 0 }
       state.lastError = null
+      const screencast = args.screencast !== false
       const result = await requestExtension('start', {
         url: args.url || 'about:blank',
         groupName: args.group_name || 'DSH Stream',
+        screencast,
+        ...(typeof args.active === 'boolean' ? { active: args.active } : {}),
+        ...(typeof args.hud === 'boolean' ? { hud: args.hud } : {}),
       }, { timeoutMs: 20000 })
       state.streamActive = true
+      state.screencastEnabled = screencast
       state.tabId = result.tabId ?? null
       state.groupId = result.groupId ?? null
       state.trace = []
@@ -911,6 +954,7 @@ export function apply(ctx, rawConfig = {}) {
         title: result.title || '',
         url: result.url || args.url || 'about:blank',
         groupId: result.groupId ?? null,
+        screencast,
       }
     },
   }))
@@ -981,7 +1025,7 @@ export function apply(ctx, rawConfig = {}) {
     description: 'Execute one browser action, wait for the page to produce a newer frame, and return the next frame image in one call. Combines action + wait_for_change + observe.',
     parameters: {
       properties: {
-        action: { type: 'string', enum: ['click', 'type', 'key', 'scroll', 'navigate'], description: 'Action to execute.' },
+        action: { type: 'string', enum: ['click', 'type', 'key', 'scroll', 'navigate', 'handle_dialog'], description: 'Action to execute.' },
         params: { type: 'object', additionalProperties: true, description: 'Action parameters: selector/text/x/y/button/click_count for click; text/selector/x/y/clear for type; key/modifiers for key; delta_x/delta_y/x/y for scroll; url for navigate.' },
         timeout_ms: { type: 'integer', description: 'Maximum wait for the next frame after the action, default 3000, max 60000.' },
         wait_for_change: { type: 'boolean', description: 'Wait for a newer frame; set false to only execute the action (default true).' },
@@ -1056,7 +1100,7 @@ export function apply(ctx, rawConfig = {}) {
             type: 'object',
             additionalProperties: true,
             properties: {
-              action: { type: 'string', enum: ['click', 'type', 'key', 'scroll', 'navigate'] },
+              action: { type: 'string', enum: ['click', 'type', 'key', 'scroll', 'navigate', 'handle_dialog'] },
               params: { type: 'object', additionalProperties: true },
               wait_for_change: { type: 'boolean', description: 'Wait for a new frame after this step; default true.' },
               timeout_ms: { type: 'integer', description: 'Per-step wait timeout; defaults to default_timeout_ms.' },
@@ -1226,10 +1270,15 @@ export function apply(ctx, rawConfig = {}) {
   }))
 
   registerTool(makeTool({
-    name: 'browser_snapshot',
-    description: 'Return visible interactive elements (links, buttons, inputs, selects) with text, bounding rectangles, and CSS selectors from the streamed tab.',
-    parameters: {},
-    execute: async () => requestExtension('snapshot', {}, { timeoutMs: 10000 }),
+    name: 'browser_handle_dialog',
+    description: 'Accept or dismiss a blocking native JavaScript dialog (alert / confirm / prompt / beforeunload) on the active tab.',
+    parameters: {
+      properties: {
+        accept: { type: 'boolean', description: 'True to accept/OK, false to cancel/dismiss (default true).' },
+        prompt_text: { type: 'string', description: 'Optional text to enter when accepting a prompt() dialog.' },
+      },
+    },
+    execute: async (args) => runAction('handle_dialog', args),
   }))
 
   registerTool(makeTool({

@@ -19,9 +19,64 @@ let heartbeatTimer = null
 let requestChain = Promise.resolve()
 let lastError = ''
 
-/** @type {null | {tabId:number, windowId:number, groupId:number|null, seq:number, frameCount:number, startedAt:number, lastFrameAt:number, url:string, title:string}} */
+/** @type {null | {tabId:number, windowId:number, groupId:number|null, seq:number, frameCount:number, startedAt:number, lastFrameAt:number, url:string, title:string, screencast:boolean, hud:boolean, pendingDialog:object|null}} */
 let stream = null
 const attachedTabs = new Set()
+
+async function saveStreamSession() {
+  try {
+    if (!stream) {
+      await chrome.storage.session.remove('dshStreamState')
+      return
+    }
+    await chrome.storage.session.set({
+      dshStreamState: {
+        tabId: stream.tabId,
+        windowId: stream.windowId,
+        groupId: stream.groupId,
+        url: stream.url,
+        title: stream.title,
+        screencast: Boolean(stream.screencast),
+        hud: stream.hud !== false,
+      },
+    })
+  } catch {}
+}
+
+async function restoreStreamSession() {
+  if (stream) return
+  try {
+    const data = await chrome.storage.session.get('dshStreamState')
+    const saved = data?.dshStreamState
+    if (!saved || typeof saved.tabId !== 'number') return
+    const targets = await chrome.debugger.getTargets()
+    const stillAttached = targets.some((t) => t.attached && t.tabId === saved.tabId)
+    if (!stillAttached) {
+      await chrome.storage.session.remove('dshStreamState')
+      return
+    }
+    const tab = await chrome.tabs.get(saved.tabId).catch(() => null)
+    if (!tab) {
+      await chrome.storage.session.remove('dshStreamState')
+      return
+    }
+    attachedTabs.add(saved.tabId)
+    stream = {
+      tabId: saved.tabId,
+      windowId: tab.windowId ?? saved.windowId,
+      groupId: saved.groupId ?? null,
+      seq: 0,
+      frameCount: 0,
+      startedAt: Date.now(),
+      lastFrameAt: 0,
+      url: tab.url || saved.url || '',
+      title: tab.title || saved.title || '',
+      screencast: Boolean(saved.screencast),
+      hud: saved.hud !== false,
+      pendingDialog: null,
+    }
+  } catch {}
+}
 
 function log(...args) {
   console.log('[DSH-Browser-Stream]', ...args)
@@ -199,6 +254,11 @@ async function cdp(tabId, method, params = {}) {
 }
 
 async function evaluate(tabId, expression) {
+  if (stream && stream.tabId === tabId && stream.pendingDialog) {
+    throw new Error(
+      `Tab ${tabId} has a blocking JS dialog (${stream.pendingDialog.type}: "${stream.pendingDialog.message}"). Call browser_handle_dialog first.`,
+    )
+  }
   const res = await cdp(tabId, 'Runtime.evaluate', {
     expression,
     returnByValue: true,
@@ -248,9 +308,16 @@ async function ensureHud(tabId) {
 }
 
 async function hudAction(tabId, payload) {
+  if (stream && stream.tabId === tabId && stream.hud === false) return
   try {
     if (!(await ensureHud(tabId))) return
     await chrome.tabs.sendMessage(tabId, { type: 'hud_action', ...payload })
+  } catch {}
+}
+
+async function hudHideTemp(tabId, hidden) {
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: 'hud_hide_temp', hidden: Boolean(hidden) })
   } catch {}
 }
 
@@ -351,6 +418,7 @@ function onScreencastFrame(tabId, params) {
 
 function clearStreamState() {
   stream = null
+  saveStreamSession().catch(() => {})
 }
 
 async function stopStreamInternal(closeTab = false) {
@@ -384,22 +452,28 @@ async function stopStreamInternal(closeTab = false) {
 }
 
 async function startStream(params) {
+  await restoreStreamSession()
   if (stream) throw new Error('A browser stream tab is already active. Stop it before starting another.')
   const url = typeof params.url === 'string' && params.url ? params.url : 'about:blank'
   const groupName = typeof params.groupName === 'string' && params.groupName.trim()
     ? params.groupName.trim().slice(0, 24)
     : 'DSH Stream'
+  const screencastEnabled = params.screencast !== false
+  const hudEnabled = params.hud !== false
+  const active = typeof params.active === 'boolean' ? params.active : screencastEnabled
 
   let tab = null
   let attached = false
   let groupId = null
   try {
-    // Chrome may not produce compositor frames for a background tab, so make
-    // the dedicated stream tab active while it is being observed.
-    tab = await chrome.tabs.create({ url, active: true })
-    try {
-      await chrome.tabs.update(tab.id, { active: true })
-    } catch {}
+    // Chrome may not produce compositor frames for a background tab, so activate
+    // by default when screencast is enabled; allow background tabs when screencast is off.
+    tab = await chrome.tabs.create({ url, active })
+    if (active) {
+      try {
+        await chrome.tabs.update(tab.id, { active: true })
+      } catch {}
+    }
     try {
       groupId = await chrome.tabs.group({ tabIds: [tab.id] })
       await chrome.tabGroups.update(groupId, { title: groupName, color: 'blue' })
@@ -427,30 +501,39 @@ async function startStream(params) {
       lastFrameAt: 0,
       url: info.url || url,
       title: info.title || '',
+      screencast: screencastEnabled,
+      hud: hudEnabled,
+      pendingDialog: null,
     }
-    await ensureHud(tab.id)
-    const initialViewport = await getViewport(tab.id).catch(() => ({ width: 1280, height: 800 }))
-    await hudAction(tab.id, {
-      statusText: 'DSH 已接管当前标签页',
-      x: initialViewport.width / 2,
-      y: initialViewport.height / 2,
-      cursorTag: 'DSH',
-      instant: true,
-    })
-    await cdp(tab.id, 'Page.startScreencast', {
-      format: 'jpeg',
-      quality: 60,
-      maxWidth: 1024,
-      maxHeight: 1024,
-      everyNthFrame: 1,
-    })
+    await saveStreamSession()
+    if (hudEnabled) {
+      await ensureHud(tab.id)
+      const initialViewport = await getViewport(tab.id).catch(() => ({ width: 1280, height: 800 }))
+      await hudAction(tab.id, {
+        statusText: 'DSH 已接管当前标签页',
+        x: initialViewport.width / 2,
+        y: initialViewport.height / 2,
+        cursorTag: 'DSH',
+        instant: true,
+      })
+    }
+    if (screencastEnabled) {
+      await cdp(tab.id, 'Page.startScreencast', {
+        format: 'jpeg',
+        quality: 60,
+        maxWidth: 1024,
+        maxHeight: 1024,
+        everyNthFrame: 1,
+      })
+    }
     return {
       tabId: tab.id,
       windowId: info.windowId,
       title: info.title || '',
       url: info.url || url,
       groupId,
-      stream: true,
+      stream: screencastEnabled,
+      hud: hudEnabled,
     }
   } catch (error) {
     if (tab) {
@@ -494,32 +577,63 @@ function resolveSelectorPointExpression(selector) {
 function resolveTextPointExpression(text) {
   return `(() => {
     const wanted = ${JSON.stringify(text)}.trim().toLowerCase();
-    const direct = Array.from(document.querySelectorAll('button,a,input[type=button],input[type=submit],[role=button],[role=menuitem],[role=menuitemradio],[role=option],label,summary,[onclick]'));
-    const seen = new Set(direct);
-    const all = direct.slice();
-    for (const el of document.querySelectorAll('*')) {
-      if (seen.has(el) || el.tagName === 'OPTION') continue;
-      try { if (getComputedStyle(el).cursor !== 'pointer') continue; } catch { continue; }
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      all.push(el);
-      seen.add(el);
-    }
+    const sel = 'button,a,input[type=button],input[type=submit],[role=button],[role=link],[role=menuitem],[role=menuitemradio],[role=tab],[role=option],label,summary,[onclick]';
+    const seen = new Set();
+    const candidates = [];
+    const walk = (root, offX, offY, win, depth) => {
+      if (!root || !root.querySelectorAll || depth > 4) return;
+      for (const el of root.querySelectorAll(sel)) {
+        if (seen.has(el) || el.tagName === 'OPTION') continue;
+        seen.add(el);
+        const r = el.getBoundingClientRect();
+        let cs;
+        try { cs = win.getComputedStyle(el); } catch { continue; }
+        if (r.width <= 0 || r.height <= 0 || cs.display === 'none' || cs.visibility === 'hidden') continue;
+        candidates.push({ el, offX, offY });
+      }
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) walk(el.shadowRoot, offX, offY, win, depth);
+        if (el.tagName === 'IFRAME') {
+          try {
+            const doc = el.contentDocument;
+            if (doc) {
+              const fr = el.getBoundingClientRect();
+              const cs = win.getComputedStyle(el);
+              const bl = parseFloat(cs.borderLeftWidth || '0') || 0;
+              const bt = parseFloat(cs.borderTopWidth || '0') || 0;
+              walk(doc, offX + fr.left + bl, offY + fr.top + bt, el.contentWindow || win, depth + 1);
+            }
+          } catch {}
+        }
+      }
+    };
+    walk(document, 0, 0, window, 0);
     const labelOf = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-    const pick = all.find((el) => labelOf(el) === wanted)
-      || all.find((el) => labelOf(el).includes(wanted));
-    if (!pick) return null;
-    let r = pick.getBoundingClientRect();
+    const exact = candidates.filter((c) => labelOf(c.el) === wanted);
+    const matches = exact.length > 0 ? exact : candidates.filter((c) => labelOf(c.el).includes(wanted));
+    if (matches.length === 0) return null;
+    if (matches.length > 1) {
+      return {
+        ambiguous: true,
+        count: matches.length,
+        samples: matches.slice(0, 5).map((m) => ({
+          tag: m.el.tagName.toLowerCase(),
+          text: (m.el.innerText || m.el.value || m.el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 60),
+        })),
+      };
+    }
+    const pick = matches[0];
+    let r = pick.el.getBoundingClientRect();
     if (r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth) {
-      pick.scrollIntoView({ block: 'center', inline: 'center' });
-      r = pick.getBoundingClientRect();
+      pick.el.scrollIntoView({ block: 'center', inline: 'center' });
+      r = pick.el.getBoundingClientRect();
     }
     return {
-      x: r.left + r.width / 2,
-      y: r.top + r.height / 2,
-      rect: { left: r.left, top: r.top, width: r.width, height: r.height },
-      tag: pick.tagName.toLowerCase(),
-      text: (pick.innerText || pick.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
+      x: pick.offX + r.left + r.width / 2,
+      y: pick.offY + r.top + r.height / 2,
+      rect: { left: pick.offX + r.left, top: pick.offY + r.top, width: r.width, height: r.height },
+      tag: pick.el.tagName.toLowerCase(),
+      text: (pick.el.innerText || pick.el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
     };
   })()`
 }
@@ -527,7 +641,10 @@ function resolveTextPointExpression(text) {
 async function resolvePoint(tabId, params) {
   if (typeof params.ref === 'string' && params.ref.length > 0) {
     const point = await evaluate(tabId, `(() => {
-      const el = window.__dshActionRefs?.get(${JSON.stringify(params.ref)});
+      const entry = window.__dshActionRefs?.get(${JSON.stringify(params.ref)});
+      const el = entry?.el || entry;
+      const offX = entry?.offX || 0;
+      const offY = entry?.offY || 0;
       if (!el) return null;
       let r = el.getBoundingClientRect();
       if (r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth) {
@@ -535,9 +652,9 @@ async function resolvePoint(tabId, params) {
         r = el.getBoundingClientRect();
       }
       return {
-        x: r.left + r.width / 2,
-        y: r.top + r.height / 2,
-        rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+        x: offX + r.left + r.width / 2,
+        y: offY + r.top + r.height / 2,
+        rect: { left: offX + r.left, top: offY + r.top, width: r.width, height: r.height },
         tag: el.tagName.toLowerCase(),
         text: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
       };
@@ -553,6 +670,9 @@ async function resolvePoint(tabId, params) {
   if (typeof params.text === 'string' && params.text.trim().length > 0) {
     const point = await evaluate(tabId, resolveTextPointExpression(params.text))
     if (!point) throw new Error(`No clickable element matches text: ${params.text}`)
+    if (point.ambiguous) {
+      throw new Error(`Multiple (${point.count}) clickable elements match text "${params.text}": ${JSON.stringify(point.samples)}. Use browser_state ref or selector instead.`)
+    }
     return point
   }
   if (typeof params.x === 'number' && typeof params.y === 'number') {
@@ -647,73 +767,6 @@ function keyDefinition(key) {
   throw new Error(`Unsupported key: ${key}`)
 }
 
-async function snapshot(tabId) {
-  const expression = `JSON.stringify((() => {
-    const sel = 'a,button,input,textarea,select,[role="button"],[role="link"],[contenteditable="true"],[onclick]';
-    const els = Array.from(document.querySelectorAll(sel));
-    const out = [];
-    const pathOf = (el) => {
-      if (el.id) return '#' + CSS.escape(el.id);
-      const parts = [];
-      let cur = el;
-      while (cur && cur.nodeType === 1 && cur !== document.body) {
-        let part = cur.tagName.toLowerCase();
-        if (typeof cur.className === 'string' && cur.className.trim()) {
-          const classes = cur.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).map((c) => CSS.escape(c));
-          if (classes.length) part += '.' + classes.join('.');
-        }
-        const parent = cur.parentElement;
-        if (parent) {
-          const sibs = Array.from(parent.children).filter((n) => n.tagName === cur.tagName);
-          if (sibs.length > 1) part += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';
-        }
-        parts.unshift(part);
-        cur = parent;
-        if (parts.length >= 5) break;
-      }
-      return parts.join(' > ');
-    };
-    for (const el of els) {
-      const r = el.getBoundingClientRect();
-      const style = getComputedStyle(el);
-      if (r.width <= 0 || r.height <= 0 || style.display === 'none' || style.visibility === 'hidden') continue;
-      const text = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
-      const item = {
-        index: out.length,
-        tag: el.tagName.toLowerCase(),
-        type: el.getAttribute('type') || '',
-        text,
-        rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
-        center: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) },
-        selector: pathOf(el)
-      };
-      const id = el.getAttribute('id');
-      if (id) item.id = id;
-      const name = el.getAttribute('name');
-      if (name) item.name = name;
-      const placeholder = el.getAttribute('placeholder');
-      if (placeholder) item.placeholder = placeholder;
-      const href = el.getAttribute('href');
-      if (href) item.href = href;
-      if (el.value && String(el.value).length <= 100) item.value = String(el.value);
-      out.push(item);
-      if (out.length >= 200) break;
-    }
-    return {
-      url: location.href,
-      title: document.title,
-      viewport: { width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1 },
-      elements: out
-    };
-  })())`
-  const raw = await evaluate(tabId, expression)
-  try {
-    return JSON.parse(raw)
-  } catch {
-    throw new Error('Could not build page snapshot')
-  }
-}
-
 function stateExpression(params = {}) {
   const maxElements = Math.max(1, Math.min(Number(params.maxElements) || 250, 500))
   const includeHidden = Boolean(params.includeHidden)
@@ -724,6 +777,7 @@ function stateExpression(params = {}) {
     window.__dshActionRefs = refs;
     const seen = new Set();
     const out = [];
+    const crossOriginIframes = [];
     const maxElements = ${maxElements};
     const includeHidden = ${includeHidden};
     const includeText = ${includeText};
@@ -735,7 +789,7 @@ function stateExpression(params = {}) {
       if (el.id) return '#' + CSS.escape(el.id);
       const parts = [];
       let cur = el;
-      while (cur && cur.nodeType === 1 && cur !== document.body) {
+      while (cur && cur.nodeType === 1 && cur !== cur.ownerDocument?.body) {
         let part = cur.tagName.toLowerCase();
         if (typeof cur.className === 'string' && cur.className.trim()) {
           const classes = cur.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).map((c) => CSS.escape(c));
@@ -754,16 +808,21 @@ function stateExpression(params = {}) {
     };
     const addEl = (el, meta = {}) => {
       if (!el || seen.has(el) || out.length >= maxElements) return;
-      if (el.tagName === 'OPTION') return;
+      if (el.tagName === 'OPTION' || el.id === '__dsh_browser_stream_hud__') return;
+      const offX = meta.offX || 0;
+      const offY = meta.offY || 0;
+      const win = meta.win || window;
       const r = el.getBoundingClientRect();
       let style;
-      try { style = getComputedStyle(el); } catch { return; }
+      try { style = win.getComputedStyle(el); } catch { return; }
       const isVisible = visible(el, r, style);
       if (!includeHidden && !isVisible) return;
       seen.add(el);
       const index = out.length;
       const ref = 'e' + index;
-      refs.set(ref, el);
+      refs.set(ref, { el, offX, offY });
+      const absLeft = offX + r.left;
+      const absTop = offY + r.top;
       const item = {
         ref,
         index,
@@ -772,13 +831,14 @@ function stateExpression(params = {}) {
         type: el.getAttribute('type') || '',
         text: textOf(el),
         visible: isVisible,
-        inViewport: r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth,
+        inViewport: (absTop + r.height) > 0 && (absLeft + r.width) > 0 && absTop < window.innerHeight && absLeft < window.innerWidth,
         disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true',
-        rect: { x: round(r.left), y: round(r.top), width: round(r.width), height: round(r.height) },
-        center: { x: round(r.left + r.width / 2), y: round(r.top + r.height / 2) },
+        rect: { x: round(absLeft), y: round(absTop), width: round(r.width), height: round(r.height) },
+        center: { x: round(absLeft + r.width / 2), y: round(absTop + r.height / 2) },
         selector: pathOf(el),
         shadow: Boolean(meta.shadow),
         custom: Boolean(meta.custom),
+        ...(meta.frameDepth > 0 ? { inIframe: meta.frameDepth } : {}),
       };
       const id = el.getAttribute('id');
       if (id) item.id = id;
@@ -795,7 +855,7 @@ function stateExpression(params = {}) {
       if (typeof el.value === 'string' && el.value.length <= 200) item.value = el.value;
       if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) item.checked = Boolean(el.checked);
       if (el.tagName === 'SELECT') {
-        item.options = Array.from(el.options).map((o) => ({
+        item.options = Array.from(el.options).slice(0, 30).map((o) => ({
           value: o.value,
           label: (o.label || o.textContent || '').replace(/\\s+/g, ' ').trim(),
           selected: Boolean(o.selected),
@@ -805,30 +865,51 @@ function stateExpression(params = {}) {
       out.push(item);
     };
     const primarySel = 'a[href],button,input:not([type="hidden"]),textarea,select,[contenteditable="true"],[role="button"],[role="link"],[role="menuitem"],[role="tab"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="slider"],[onclick],[tabindex]';
-    const visitRoot = (root, shadow) => {
+    const visitRoot = (root, shadow, offX, offY, win, frameDepth) => {
+      if (!root || frameDepth > 4) return;
       let rootEls = [];
       try { rootEls = Array.from(root.querySelectorAll(primarySel)); } catch {}
-      for (const el of rootEls) addEl(el, { shadow });
+      for (const el of rootEls) addEl(el, { shadow, offX, offY, win, frameDepth });
       let all = [];
       try { all = Array.from(root.querySelectorAll('*')); } catch {}
       for (const el of all) {
-        if (el.shadowRoot) visitRoot(el.shadowRoot, true);
+        if (el.id === '__dsh_browser_stream_hud__') continue;
+        if (el.shadowRoot) visitRoot(el.shadowRoot, true, offX, offY, win, frameDepth);
+        if (el.tagName === 'IFRAME') {
+          const fr = el.getBoundingClientRect();
+          try {
+            const doc = el.contentDocument;
+            if (doc) {
+              const cs = win.getComputedStyle(el);
+              const bl = parseFloat(cs.borderLeftWidth || '0') || 0;
+              const bt = parseFloat(cs.borderTopWidth || '0') || 0;
+              visitRoot(doc, shadow, offX + fr.left + bl, offY + fr.top + bt, el.contentWindow || win, frameDepth + 1);
+            }
+          } catch {
+            if (fr.width > 0 && fr.height > 0) {
+              crossOriginIframes.push({
+                src: (el.getAttribute('src') || '').slice(0, 200),
+                rect: { x: round(offX + fr.left), y: round(offY + fr.top), width: round(fr.width), height: round(fr.height) },
+              });
+            }
+          }
+        }
       }
       for (const el of all) {
         if (out.length >= maxElements) break;
-        if (seen.has(el) || el.tagName === 'OPTION') continue;
+        if (seen.has(el) || el.tagName === 'OPTION' || el.id === '__dsh_browser_stream_hud__') continue;
         const tag = el.tagName.toLowerCase();
         if (tag === 'svg' || tag === 'g' || tag === 'path' || tag === 'span' || tag === 'i' || tag === 'img' || tag === 'input' || tag === 'option') continue;
         if (el.parentElement && el.parentElement.closest(primarySel)) continue;
         let style;
-        try { style = getComputedStyle(el); } catch { continue; }
+        try { style = win.getComputedStyle(el); } catch { continue; }
         if (style.cursor !== 'pointer') continue;
         const r = el.getBoundingClientRect();
         if (!includeHidden && (r.width <= 0 || r.height <= 0 || style.display === 'none' || style.visibility === 'hidden')) continue;
-        addEl(el, { shadow, custom: true });
+        addEl(el, { shadow, custom: true, offX, offY, win, frameDepth });
       }
     };
-    visitRoot(document, false);
+    visitRoot(document, false, 0, 0, window, 0);
     const bodyText = includeText
       ? (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, textLimit)
       : undefined;
@@ -840,6 +921,7 @@ function stateExpression(params = {}) {
       bodyText,
       total: out.length,
       truncated: out.length >= maxElements,
+      ...(crossOriginIframes.length > 0 ? { crossOriginIframes } : {}),
       elements: out,
     };
   })())`
@@ -885,8 +967,20 @@ async function handleRequest(method, params) {
   if (method === 'start') return startStream(params)
   if (method === 'stop') return stopStreamInternal(Boolean(params.closeTab))
 
+  await restoreStreamSession()
   if (!stream) throw new Error('No active stream tab. Call browser_stream_start first.')
   const tabId = stream.tabId
+
+  if (method === 'handle_dialog') {
+    const accept = params.accept !== false
+    const cdpParams = { accept }
+    if (typeof params.promptText === 'string') cdpParams.promptText = params.promptText
+    const prev = stream.pendingDialog
+    await cdp(tabId, 'Page.handleJavaScriptDialog', cdpParams)
+    stream.pendingDialog = null
+    await hudAction(tabId, { statusText: accept ? '已确认原生弹窗' : '已取消原生弹窗' })
+    return { tabId, handled: true, accept, dialog: prev }
+  }
 
   if (method === 'navigate') {
     if (typeof params.url !== 'string' || !params.url) throw new Error('url is required')
@@ -896,8 +990,16 @@ async function handleRequest(method, params) {
   }
 
   if (method === 'capture') {
-    const res = await cdp(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 60, fromSurface: true })
-    return { tabId, base64: res.data, mimeType: 'image/jpeg' }
+    await hudHideTemp(tabId, true)
+    await sleep(40)
+    try {
+      const res = await cdp(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 75, fromSurface: true })
+      const bytes = base64ToBytes(res.data)
+      const dims = jpegDimensions(bytes) || {}
+      return { tabId, base64: res.data, mimeType: 'image/jpeg', width: dims.width || 0, height: dims.height || 0 }
+    } finally {
+      await hudHideTemp(tabId, false)
+    }
   }
 
   if (method === 'viewport') {
@@ -931,7 +1033,7 @@ async function handleRequest(method, params) {
     let hudPoint = null
     if (params.selector || params.ref) {
       const lookup = params.ref
-        ? `window.__dshActionRefs?.get(${JSON.stringify(params.ref)})`
+        ? `(window.__dshActionRefs?.get(${JSON.stringify(params.ref)})?.el || window.__dshActionRefs?.get(${JSON.stringify(params.ref)}))`
         : `document.querySelector(${JSON.stringify(params.selector)})`
       const expression = `(() => {
         const el = ${lookup};
@@ -1053,7 +1155,7 @@ async function handleRequest(method, params) {
 
   if (method === 'snapshot') {
     await hudAction(tabId, { statusText: '读取页面结构' })
-    return { tabId, ...(await snapshot(tabId)) }
+    return pageState(tabId, { maxElements: 200, includeHidden: false, includeText: false })
   }
 
   throw new Error(`Unknown method: ${method}`)
@@ -1063,6 +1165,17 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (!stream || source.tabId !== stream.tabId) return
   if (method === 'Page.screencastFrame') {
     onScreencastFrame(source.tabId, params)
+  } else if (method === 'Page.javascriptDialogOpening') {
+    stream.pendingDialog = {
+      type: params.type || 'alert',
+      message: params.message || '',
+      url: params.url || '',
+      defaultPrompt: params.defaultPrompt || '',
+      ts: Date.now(),
+    }
+    sendEvent('dialogOpened', { tabId: source.tabId, dialog: stream.pendingDialog })
+  } else if (method === 'Page.javascriptDialogClosed') {
+    stream.pendingDialog = null
   }
 })
 
@@ -1160,18 +1273,5 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return false
 })
 
-async function detachOrphans() {
-  try {
-    const targets = await chrome.debugger.getTargets()
-    for (const target of targets) {
-      if (!target.attached || typeof target.tabId !== 'number' || target.tabId < 0) continue
-      if (stream && stream.tabId === target.tabId) continue
-      await chrome.debugger.detach({ tabId: target.tabId }).catch(() => {})
-      hudDestroy(target.tabId).catch(() => {})
-    }
-  } catch {}
-}
-
 updateBadge()
-detachOrphans()
-loadSettings().finally(() => connect())
+restoreStreamSession().finally(() => loadSettings().finally(() => connect()))

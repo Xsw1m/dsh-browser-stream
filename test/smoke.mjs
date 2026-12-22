@@ -89,6 +89,13 @@ ws.onmessage = (event) => {
       ok: true,
       result: { tabId: 42, url: 'https://example.test', title: 'Test page', hasSelector: true, hasText: true, urlMatches: true },
     }))
+  } else if (msg.method === 'capture') {
+    ws.send(JSON.stringify({
+      type: 'response',
+      id: msg.id,
+      ok: true,
+      result: { tabId: 42, base64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64'), mimeType: 'image/jpeg', width: 100, height: 50 },
+    }))
   } else {
     ws.send(JSON.stringify({
       type: 'response',
@@ -149,7 +156,11 @@ assert.equal(clicked.params.imageHeight, 50)
 await tools.get('browser_type').execute({ text: 'hello', selector: '#q' }, {})
 await tools.get('browser_key').execute({ key: 'Enter' }, {})
 await tools.get('browser_scroll').execute({ delta_y: 300 }, {})
-await tools.get('browser_snapshot').execute({}, {})
+assert.equal(tools.has('browser_snapshot'), false, 'Redundant browser_snapshot should be removed in favor of browser_state')
+const dialogRes = await tools.get('browser_handle_dialog').execute({ accept: true, prompt_text: 'ok' }, {})
+assert.equal(dialogRes.method, 'handle_dialog')
+assert.equal(dialogRes.params.accept, true)
+assert.equal(dialogRes.params.promptText, 'ok')
 await tools.get('browser_navigate').execute({ url: 'https://example.test/next' }, {})
 
 const actObserved = await tools.get('browser_act_and_observe').execute({
@@ -190,8 +201,19 @@ assert.ok(trace.total > 0)
 const stopped = await tools.get('browser_stream_stop').execute({ close_tab: true }, {})
 assert.equal(stopped.stopped, true)
 assert.equal(stopped.closedTab, true)
+
+// Verify on-demand mode (screencast: false) falls back to capture on browser_observe
+const onDemand = await tools.get('browser_stream_start').execute({ url: 'https://example.test', screencast: false, hud: false }, {})
+assert.equal(onDemand.started, true)
+assert.equal(onDemand.screencast, false)
+const onDemandObserved = await tools.get('browser_observe').execute({}, {})
+assert.equal(onDemandObserved.image.attachmentId, 'attachment-1')
+await tools.get('browser_stream_stop').execute({ close_tab: true }, {})
+
 assert.ok(requests.some((r) => r.method === 'click'))
 assert.ok(requests.some((r) => r.method === 'navigate'))
+assert.ok(requests.some((r) => r.method === 'capture'))
+assert.ok(requests.some((r) => r.method === 'handle_dialog'))
 
 ws.close()
 await sleep(100)

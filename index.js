@@ -329,6 +329,10 @@ export function apply(ctx, rawConfig = {}) {
     nextRequestId: 1,
     stats: { frames: 0, droppedFrames: 0, bytes: 0 },
     lastError: null,
+    trace: [],
+    traceSeq: 0,
+    lastUrl: null,
+    lastTitle: null,
   }
 
   const log = (...args) => {
@@ -696,16 +700,18 @@ export function apply(ctx, rawConfig = {}) {
     const pick = (a, b) => (raw[a] !== undefined ? raw[a] : raw[b])
     switch (action) {
       case 'click': {
+        const ref = raw.ref
         const selector = raw.selector
         const text = raw.text
         const x = raw.x
         const y = raw.y
-        if (!selector && !text && (typeof x !== 'number' || typeof y !== 'number')) {
-          throw new Error('click requires selector, text, or both x and y')
+        if (!ref && !selector && !text && (typeof x !== 'number' || typeof y !== 'number')) {
+          throw new Error('click requires ref, selector, text, or both x and y')
         }
         return {
           method: 'click',
           params: {
+            ref,
             selector,
             text,
             x,
@@ -723,6 +729,7 @@ export function apply(ctx, rawConfig = {}) {
           method: 'type',
           params: {
             text: raw.text,
+            ref: raw.ref,
             selector: raw.selector,
             x: raw.x,
             y: raw.y,
@@ -765,7 +772,68 @@ export function apply(ctx, rawConfig = {}) {
 
   async function runAction(action, raw = {}) {
     const spec = actionRequest(action, raw)
-    return requestExtension(spec.method, spec.params, { timeoutMs: 15000 })
+    const beforeSeq = state.frame?.seq ?? 0
+    try {
+      const result = await requestExtension(spec.method, spec.params, { timeoutMs: 15000 })
+      recordTrace({
+        kind: 'action',
+        action,
+        params: raw,
+        result,
+        frameBefore: beforeSeq,
+        frameAfter: state.frame?.seq ?? null,
+      })
+      return result
+    } catch (error) {
+      recordTrace({
+        kind: 'action',
+        action,
+        params: raw,
+        error: error?.message || String(error),
+        frameBefore: beforeSeq,
+        frameAfter: state.frame?.seq ?? null,
+      })
+      throw error
+    }
+  }
+
+  function recordTrace(entry) {
+    state.traceSeq += 1
+    state.trace.push({
+      id: state.traceSeq,
+      ts: Date.now(),
+      tabId: state.tabId,
+      url: state.lastUrl,
+      title: state.lastTitle,
+      frameSeq: state.frame?.seq ?? null,
+      ...entry,
+    })
+    if (state.trace.length > 400) state.trace.splice(0, state.trace.length - 400)
+  }
+
+  async function waitForExpectation(expect = {}, timeoutMs = 3000, signal) {
+    const deadline = Date.now() + Math.max(1, Math.min(Number(timeoutMs) || 3000, 60000))
+    const selector = typeof expect.selector === 'string' && expect.selector ? expect.selector : undefined
+    const text = typeof expect.text === 'string' && expect.text ? expect.text : undefined
+    const urlContains = typeof expect.url_contains === 'string'
+      ? expect.url_contains
+      : (typeof expect.urlContains === 'string' ? expect.urlContains : undefined)
+    if (!selector && !text && !urlContains) {
+      return { ok: true, timedOut: false, check: null }
+    }
+    let last = null
+    while (true) {
+      if (signal?.aborted) throw new Error('Expectation wait aborted')
+      try {
+        last = await requestExtension('check', { selector, text, urlContains }, { timeoutMs: 5000 })
+        const ok = (!selector || last.hasSelector) && (!text || last.hasText) && (!urlContains || last.urlMatches)
+        if (ok) return { ok: true, timedOut: false, check: last }
+      } catch (error) {
+        last = { error: error?.message || String(error) }
+      }
+      if (Date.now() >= deadline) return { ok: false, timedOut: true, check: last }
+      await new Promise((resolve) => setTimeout(resolve, 120))
+    }
   }
 
   async function waitAfterAction({ beforeSeq, waitForChangeFlag = true, timeoutMs = 3000, waitMs = 0, signal } = {}) {
@@ -832,6 +900,10 @@ export function apply(ctx, rawConfig = {}) {
       state.streamActive = true
       state.tabId = result.tabId ?? null
       state.groupId = result.groupId ?? null
+      state.trace = []
+      state.traceSeq = 0
+      state.lastUrl = result.url ?? null
+      state.lastTitle = result.title ?? null
       return {
         started: true,
         tabId: result.tabId,
@@ -914,6 +986,7 @@ export function apply(ctx, rawConfig = {}) {
         timeout_ms: { type: 'integer', description: 'Maximum wait for the next frame after the action, default 3000, max 60000.' },
         wait_for_change: { type: 'boolean', description: 'Wait for a newer frame; set false to only execute the action (default true).' },
         wait_ms: { type: 'integer', description: 'Optional fixed delay when wait_for_change is false.' },
+        expect: { type: 'object', additionalProperties: true, description: 'Optional DOM/URL expectation to poll after the action instead of waiting only for a frame: { selector?, text?, url_contains? }.' },
         include_image: { type: 'boolean', description: 'Include the next frame image in the result; default true.' },
       },
       required: ['action'],
@@ -923,23 +996,48 @@ export function apply(ctx, rawConfig = {}) {
       if (!args.action) throw new Error('browser_act_and_observe requires action')
       const beforeSeq = state.frame?.seq ?? 0
       const actionResult = await runAction(args.action, args.params || {})
-      const waited = await waitAfterAction({
-        beforeSeq,
-        waitForChangeFlag: args.wait_for_change !== false,
-        timeoutMs: args.timeout_ms ?? 3000,
-        waitMs: args.wait_ms ?? 0,
-        signal: exec?.signal,
-      })
+      const expect = args.expect && typeof args.expect === 'object' ? args.expect : null
+      let waited
+      let expectation = null
+      if (expect) {
+        expectation = await waitForExpectation(expect, args.timeout_ms ?? 3000, exec?.signal)
+        if (expectation.check?.url) {
+          state.lastUrl = expectation.check.url
+          state.lastTitle = expectation.check.title ?? state.lastTitle
+        }
+        waited = {
+          changed: Boolean(expectation.ok),
+          timedOut: Boolean(expectation.timedOut),
+          frame: frameSummary(),
+          check: expectation.check,
+        }
+      } else {
+        waited = await waitAfterAction({
+          beforeSeq,
+          waitForChangeFlag: args.wait_for_change !== false,
+          timeoutMs: args.timeout_ms ?? 3000,
+          waitMs: args.wait_ms ?? 0,
+          signal: exec?.signal,
+        })
+      }
       const value = {
         action: args.action,
         actionResult,
         changed: Boolean(waited.changed),
         timedOut: Boolean(waited.timedOut),
         disconnected: Boolean(waited.disconnected),
+        ...(expectation ? { expectation: { ok: expectation.ok, timedOut: expectation.timedOut, check: expectation.check } } : {}),
         frame: waited.frame ?? frameSummary(),
         tabId: state.tabId,
         streamActive: state.streamActive,
       }
+      recordTrace({
+        kind: 'act_and_observe',
+        action: args.action,
+        changed: value.changed,
+        timedOut: value.timedOut,
+        expectation: value.expectation ?? null,
+      })
       if (args.include_image !== false && state.frame) {
         value.image = await saveFrameAttachment(state.frame)
       }
@@ -963,6 +1061,7 @@ export function apply(ctx, rawConfig = {}) {
               wait_for_change: { type: 'boolean', description: 'Wait for a new frame after this step; default true.' },
               timeout_ms: { type: 'integer', description: 'Per-step wait timeout; defaults to default_timeout_ms.' },
               wait_ms: { type: 'integer', description: 'Optional fixed delay when wait_for_change is false.' },
+              expect: { type: 'object', additionalProperties: true, description: 'Optional DOM/URL expectation polled after this step: { selector?, text?, url_contains? }.' },
             },
           },
           description: 'Ordered action steps. Each item contains action + params and optional wait settings.',
@@ -989,13 +1088,33 @@ export function apply(ctx, rawConfig = {}) {
         const beforeSeq = state.frame?.seq ?? 0
         try {
           const result = await runAction(action, params)
-          const waited = await waitAfterAction({
-            beforeSeq,
-            waitForChangeFlag: step.wait_for_change !== false,
-            timeoutMs: step.timeout_ms ?? defaultTimeout,
-            waitMs: step.wait_ms ?? 0,
-            signal: exec?.signal,
-          })
+          const stepExpect = step.expect && typeof step.expect === 'object' ? step.expect : null
+          let waited
+          let expectation = null
+          if (stepExpect) {
+            expectation = await waitForExpectation(stepExpect, step.timeout_ms ?? defaultTimeout, exec?.signal)
+            if (expectation.check?.url) {
+              state.lastUrl = expectation.check.url
+              state.lastTitle = expectation.check.title ?? state.lastTitle
+            }
+            waited = {
+              changed: Boolean(expectation.ok),
+              timedOut: Boolean(expectation.timedOut),
+              frame: frameSummary(),
+              check: expectation.check,
+            }
+          } else {
+            waited = await waitAfterAction({
+              beforeSeq,
+              waitForChangeFlag: step.wait_for_change !== false,
+              timeoutMs: step.timeout_ms ?? defaultTimeout,
+              waitMs: step.wait_ms ?? 0,
+              signal: exec?.signal,
+            })
+          }
+          if (!expectation?.ok && expectation) {
+            throw new Error(`Step ${i} expectation failed: ${JSON.stringify(expectation.check)}`)
+          }
           steps.push({
             index: i,
             action,
@@ -1003,6 +1122,7 @@ export function apply(ctx, rawConfig = {}) {
             result,
             changed: Boolean(waited.changed),
             timedOut: Boolean(waited.timedOut),
+            ...(expectation ? { expectation: { ok: expectation.ok, timedOut: expectation.timedOut, check: expectation.check } } : {}),
             frame: waited.frame ?? frameSummary(),
           })
         } catch (error) {
@@ -1026,6 +1146,13 @@ export function apply(ctx, rawConfig = {}) {
         streamActive: state.streamActive,
         finalFrame: frameSummary(),
       }
+      recordTrace({
+        kind: 'run_actions',
+        completed: value.completed,
+        executed: value.executed,
+        failedIndex: value.failedIndex,
+        steps: steps.map((s) => ({ index: s.index, action: s.action, ok: s.ok, error: s.error })).slice(0, 100),
+      })
       if (args.include_image && state.frame) {
         value.image = await saveFrameAttachment(state.frame)
       }
@@ -1035,9 +1162,10 @@ export function apply(ctx, rawConfig = {}) {
 
   registerTool(makeTool({
     name: 'browser_click',
-    description: 'Click in the streamed tab using a CSS selector, visible text, or x/y coordinates measured in the latest frame image.',
+    description: 'Click in the streamed tab using a state ref, CSS selector, visible text, or x/y coordinates measured in the latest frame image.',
     parameters: {
       properties: {
+        ref: { type: 'string', description: 'Element ref from browser_state, e.g. e12. Preferred for shadow DOM/custom elements.' },
         selector: { type: 'string', description: 'CSS selector of the element to click.' },
         text: { type: 'string', description: 'Visible text of a button/link/clickable element to click.' },
         x: { type: 'number', description: 'X coordinate in the latest frame image pixels.' },
@@ -1046,30 +1174,16 @@ export function apply(ctx, rawConfig = {}) {
         click_count: { type: 'integer', description: 'Click count, default 1 (2 for double click).' },
       },
     },
-    execute: async (args) => {
-      const params = {
-        selector: args.selector,
-        text: args.text,
-        x: args.x,
-        y: args.y,
-        imageWidth: state.frame?.width,
-        imageHeight: state.frame?.height,
-        button: args.button || 'left',
-        clickCount: args.click_count || 1,
-      }
-      if (!params.selector && !params.text && (typeof params.x !== 'number' || typeof params.y !== 'number')) {
-        throw new Error('browser_click requires selector, text, or both x and y')
-      }
-      return requestExtension('click', params, { timeoutMs: 10000 })
-    },
+    execute: async (args) => runAction('click', args),
   }))
 
   registerTool(makeTool({
     name: 'browser_type',
-    description: 'Insert text into the focused element, or focus a CSS selector / x-y point first and then insert text.',
+    description: 'Insert text into the focused element, or focus a state ref / CSS selector / x-y point first and then insert text.',
     parameters: {
       properties: {
         text: { type: 'string', description: 'Text to insert.' },
+        ref: { type: 'string', description: 'Element ref from browser_state to focus before typing.' },
         selector: { type: 'string', description: 'CSS selector to focus before typing.' },
         x: { type: 'number', description: 'X coordinate in the latest frame image pixels to click first.' },
         y: { type: 'number', description: 'Y coordinate in the latest frame image pixels to click first.' },
@@ -1077,18 +1191,7 @@ export function apply(ctx, rawConfig = {}) {
       },
       required: ['text'],
     },
-    execute: async (args) => {
-      if (typeof args.text !== 'string') throw new Error('browser_type requires text')
-      return requestExtension('type', {
-        text: args.text,
-        selector: args.selector,
-        x: args.x,
-        y: args.y,
-        imageWidth: state.frame?.width,
-        imageHeight: state.frame?.height,
-        clear: Boolean(args.clear),
-      }, { timeoutMs: 10000 })
-    },
+    execute: async (args) => runAction('type', args),
   }))
 
   registerTool(makeTool({
@@ -1105,13 +1208,7 @@ export function apply(ctx, rawConfig = {}) {
       },
       required: ['key'],
     },
-    execute: async (args) => {
-      if (typeof args.key !== 'string' || args.key.length === 0) throw new Error('browser_key requires key')
-      return requestExtension('key', {
-        key: args.key,
-        modifiers: Array.isArray(args.modifiers) ? args.modifiers : [],
-      }, { timeoutMs: 10000 })
-    },
+    execute: async (args) => runAction('key', args),
   }))
 
   registerTool(makeTool({
@@ -1125,14 +1222,7 @@ export function apply(ctx, rawConfig = {}) {
         y: { type: 'number', description: 'Optional Y coordinate in latest frame image pixels.' },
       },
     },
-    execute: async (args) => requestExtension('scroll', {
-      deltaX: Number(args.delta_x ?? 0),
-      deltaY: Number(args.delta_y ?? 0),
-      x: args.x,
-      y: args.y,
-      imageWidth: state.frame?.width,
-      imageHeight: state.frame?.height,
-    }, { timeoutMs: 10000 }),
+    execute: async (args) => runAction('scroll', args),
   }))
 
   registerTool(makeTool({
@@ -1140,6 +1230,69 @@ export function apply(ctx, rawConfig = {}) {
     description: 'Return visible interactive elements (links, buttons, inputs, selects) with text, bounding rectangles, and CSS selectors from the streamed tab.',
     parameters: {},
     execute: async () => requestExtension('snapshot', {}, { timeoutMs: 10000 }),
+  }))
+
+  registerTool(makeTool({
+    name: 'browser_state',
+    description: 'Return a richer DOM state for the streamed tab: interactive elements with refs, select options, disabled/visible flags, shadow DOM, and optionally hidden elements and page text. Use refs with browser_click/browser_type.',
+    parameters: {
+      properties: {
+        max_elements: { type: 'integer', description: 'Maximum elements to return, default 250, max 500.' },
+        include_hidden: { type: 'boolean', description: 'Include elements hidden by CSS/layout. Default false.' },
+        include_text: { type: 'boolean', description: 'Include a bounded body text excerpt. Default false.' },
+        max_text: { type: 'integer', description: 'Maximum body text characters when include_text is true, default 2000, max 8000.' },
+        include_image: { type: 'boolean', description: 'Include the latest frame image as well. Default false.' },
+      },
+    },
+    render: renderWithOptionalImage,
+    execute: async (args) => {
+      const result = await requestExtension('state', {
+        maxElements: args.max_elements ?? 250,
+        includeHidden: Boolean(args.include_hidden),
+        includeText: Boolean(args.include_text),
+        maxText: args.max_text ?? 2000,
+      }, { timeoutMs: 15000 })
+      state.lastUrl = result.url ?? state.lastUrl
+      state.lastTitle = result.title ?? state.lastTitle
+      recordTrace({
+        kind: 'state',
+        elementCount: Array.isArray(result.elements) ? result.elements.length : 0,
+        truncated: Boolean(result.truncated),
+      })
+      const value = {
+        ...result,
+        tabId: state.tabId,
+        streamActive: state.streamActive,
+        frame: frameSummary(),
+      }
+      if (args.include_image && state.frame) {
+        value.image = await saveFrameAttachment(state.frame)
+      }
+      return value
+    },
+  }))
+
+  registerTool(makeTool({
+    name: 'browser_trace',
+    description: 'Return recent browser action/state trace entries: actions taken, parameters, results, errors, frame sequence, URL and title. Useful for replay, auditing and planning.',
+    parameters: {
+      properties: {
+        limit: { type: 'integer', description: 'Maximum recent entries to return, default 30, max 200.' },
+        clear: { type: 'boolean', description: 'Clear the in-memory trace after returning nothing. Default false.' },
+      },
+    },
+    execute: async (args) => {
+      if (args.clear) {
+        const count = state.trace.length
+        state.trace = []
+        return { cleared: true, previousCount: count, entries: [] }
+      }
+      const limit = Math.max(1, Math.min(Number(args.limit) || 30, 200))
+      return {
+        total: state.trace.length,
+        entries: state.trace.slice(-limit),
+      }
+    },
   }))
 
   registerTool(makeTool({
@@ -1151,10 +1304,7 @@ export function apply(ctx, rawConfig = {}) {
       },
       required: ['url'],
     },
-    execute: async (args) => {
-      if (typeof args.url !== 'string' || args.url.length === 0) throw new Error('browser_navigate requires url')
-      return requestExtension('navigate', { url: args.url }, { timeoutMs: 15000 })
-    },
+    execute: async (args) => runAction('navigate', args),
   }))
 
   const startServer = () => {

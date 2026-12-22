@@ -508,6 +508,23 @@ function resolveTextPointExpression(text) {
 }
 
 async function resolvePoint(tabId, params) {
+  if (typeof params.ref === 'string' && params.ref.length > 0) {
+    const point = await evaluate(tabId, `(() => {
+      const el = window.__dshActionRefs?.get(${JSON.stringify(params.ref)});
+      if (!el) return null;
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      const r = el.getBoundingClientRect();
+      return {
+        x: r.left + r.width / 2,
+        y: r.top + r.height / 2,
+        rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+        tag: el.tagName.toLowerCase(),
+        text: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
+      };
+    })()`)
+    if (!point) throw new Error(`No element matches ref: ${params.ref}`)
+    return point
+  }
   if (typeof params.selector === 'string' && params.selector.length > 0) {
     const point = await evaluate(tabId, resolveSelectorPointExpression(params.selector))
     if (!point) throw new Error(`No element matches selector: ${params.selector}`)
@@ -677,6 +694,168 @@ async function snapshot(tabId) {
   }
 }
 
+function stateExpression(params = {}) {
+  const maxElements = Math.max(1, Math.min(Number(params.maxElements) || 250, 500))
+  const includeHidden = Boolean(params.includeHidden)
+  const includeText = Boolean(params.includeText)
+  const textLimit = Math.max(0, Math.min(Number(params.maxText) || 2000, 8000))
+  return `JSON.stringify((() => {
+    const refs = new Map();
+    window.__dshActionRefs = refs;
+    const seen = new Set();
+    const out = [];
+    const maxElements = ${maxElements};
+    const includeHidden = ${includeHidden};
+    const includeText = ${includeText};
+    const textLimit = ${textLimit};
+    const round = (n) => Math.round(n * 100) / 100;
+    const visible = (el, r, style) => r.width > 0 && r.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+    const textOf = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
+    const pathOf = (el) => {
+      if (el.id) return '#' + CSS.escape(el.id);
+      const parts = [];
+      let cur = el;
+      while (cur && cur.nodeType === 1 && cur !== document.body) {
+        let part = cur.tagName.toLowerCase();
+        if (typeof cur.className === 'string' && cur.className.trim()) {
+          const classes = cur.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).map((c) => CSS.escape(c));
+          if (classes.length) part += '.' + classes.join('.');
+        }
+        const parent = cur.parentElement;
+        if (parent) {
+          const sibs = Array.from(parent.children).filter((n) => n.tagName === cur.tagName);
+          if (sibs.length > 1) part += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';
+        }
+        parts.unshift(part);
+        cur = parent;
+        if (parts.length >= 6) break;
+      }
+      return parts.join(' > ');
+    };
+    const addEl = (el, meta = {}) => {
+      if (!el || seen.has(el) || out.length >= maxElements) return;
+      if (el.tagName === 'OPTION') return;
+      const r = el.getBoundingClientRect();
+      let style;
+      try { style = getComputedStyle(el); } catch { return; }
+      const isVisible = visible(el, r, style);
+      if (!includeHidden && !isVisible) return;
+      seen.add(el);
+      const index = out.length;
+      const ref = 'e' + index;
+      refs.set(ref, el);
+      const item = {
+        ref,
+        index,
+        tag: el.tagName.toLowerCase(),
+        role: el.getAttribute('role') || (el.tagName === 'A' ? 'link' : el.tagName === 'BUTTON' ? 'button' : ''),
+        type: el.getAttribute('type') || '',
+        text: textOf(el),
+        visible: isVisible,
+        inViewport: r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth,
+        disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true',
+        rect: { x: round(r.left), y: round(r.top), width: round(r.width), height: round(r.height) },
+        center: { x: round(r.left + r.width / 2), y: round(r.top + r.height / 2) },
+        selector: pathOf(el),
+        shadow: Boolean(meta.shadow),
+        custom: Boolean(meta.custom),
+      };
+      const id = el.getAttribute('id');
+      if (id) item.id = id;
+      const name = el.getAttribute('name');
+      if (name) item.name = name;
+      const placeholder = el.getAttribute('placeholder');
+      if (placeholder) item.placeholder = placeholder;
+      const href = el.getAttribute('href');
+      if (href) item.href = href;
+      const ariaLabel = el.getAttribute('aria-label');
+      if (ariaLabel) item.ariaLabel = ariaLabel;
+      const expanded = el.getAttribute('aria-expanded');
+      if (expanded !== null) item.expanded = expanded === 'true';
+      if (typeof el.value === 'string' && el.value.length <= 200) item.value = el.value;
+      if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) item.checked = Boolean(el.checked);
+      if (el.tagName === 'SELECT') {
+        item.options = Array.from(el.options).map((o) => ({
+          value: o.value,
+          label: (o.label || o.textContent || '').replace(/\\s+/g, ' ').trim(),
+          selected: Boolean(o.selected),
+          disabled: Boolean(o.disabled),
+        }));
+      }
+      out.push(item);
+    };
+    const primarySel = 'a[href],button,input:not([type="hidden"]),textarea,select,[contenteditable="true"],[role="button"],[role="link"],[role="menuitem"],[role="tab"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="slider"],[onclick],[tabindex]';
+    const visitRoot = (root, shadow) => {
+      let rootEls = [];
+      try { rootEls = Array.from(root.querySelectorAll(primarySel)); } catch {}
+      for (const el of rootEls) addEl(el, { shadow });
+      let all = [];
+      try { all = Array.from(root.querySelectorAll('*')); } catch {}
+      for (const el of all) {
+        if (el.shadowRoot) visitRoot(el.shadowRoot, true);
+      }
+      for (const el of all) {
+        if (out.length >= maxElements) break;
+        if (seen.has(el) || el.tagName === 'OPTION') continue;
+        let style;
+        try { style = getComputedStyle(el); } catch { continue; }
+        if (style.cursor !== 'pointer') continue;
+        const r = el.getBoundingClientRect();
+        if (!includeHidden && (r.width <= 0 || r.height <= 0 || style.display === 'none' || style.visibility === 'hidden')) continue;
+        addEl(el, { shadow, custom: true });
+      }
+    };
+    visitRoot(document, false);
+    const bodyText = includeText
+      ? (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, textLimit)
+      : undefined;
+    return {
+      url: location.href,
+      title: document.title,
+      viewport: { width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1 },
+      scroll: { x: window.scrollX, y: window.scrollY },
+      bodyText,
+      total: out.length,
+      truncated: out.length >= maxElements,
+      elements: out,
+    };
+  })())`
+}
+
+async function pageState(tabId, params = {}) {
+  const raw = await evaluate(tabId, stateExpression(params))
+  try {
+    return { tabId, ...JSON.parse(raw) }
+  } catch {
+    throw new Error('Could not build page state')
+  }
+}
+
+async function checkPage(tabId, params = {}) {
+  const selector = typeof params.selector === 'string' && params.selector ? params.selector : ''
+  const text = typeof params.text === 'string' && params.text ? params.text : ''
+  const urlContains = typeof params.urlContains === 'string' ? params.urlContains : (typeof params.url_contains === 'string' ? params.url_contains : '')
+  const expression = `JSON.stringify((() => {
+    let hasSelector = true;
+    if (${JSON.stringify(Boolean(selector))}) {
+      try { hasSelector = Boolean(document.querySelector(${JSON.stringify(selector)})); } catch { hasSelector = false; }
+    }
+    let hasText = true;
+    if (${JSON.stringify(Boolean(text))}) {
+      hasText = (document.body?.innerText || '').includes(${JSON.stringify(text)});
+    }
+    const url = location.href;
+    const urlMatches = ${JSON.stringify(Boolean(urlContains))} ? url.includes(${JSON.stringify(urlContains)}) : true;
+    return { url, title: document.title, hasSelector, hasText, urlMatches };
+  })())`
+  const raw = await evaluate(tabId, expression)
+  try {
+    return { tabId, ...JSON.parse(raw) }
+  } catch {
+    throw new Error('Could not check page')
+  }
+}
+
 async function handleRequest(method, params) {
   if (method === 'ping') return { ok: true, ts: Date.now() }
 
@@ -702,6 +881,14 @@ async function handleRequest(method, params) {
     return { tabId, ...(await getViewport(tabId)) }
   }
 
+  if (method === 'state') {
+    return pageState(tabId, params)
+  }
+
+  if (method === 'check') {
+    return checkPage(tabId, params)
+  }
+
   if (method === 'click') {
     const point = await resolvePoint(tabId, params)
     await hudAction(tabId, {
@@ -719,10 +906,13 @@ async function handleRequest(method, params) {
   if (method === 'type') {
     const text = typeof params.text === 'string' ? params.text : ''
     let hudPoint = null
-    if (params.selector) {
+    if (params.selector || params.ref) {
+      const lookup = params.ref
+        ? `window.__dshActionRefs?.get(${JSON.stringify(params.ref)})`
+        : `document.querySelector(${JSON.stringify(params.selector)})`
       const expression = `(() => {
-        const el = document.querySelector(${JSON.stringify(params.selector)});
-        if (!el) return { ok: false, error: 'selector not found' };
+        const el = ${lookup};
+        if (!el) return { ok: false, error: 'element not found' };
         el.scrollIntoView({ block: 'center', inline: 'center' });
         el.focus();
         if (${Boolean(params.clear)}) {
@@ -746,7 +936,9 @@ async function handleRequest(method, params) {
         };
       })()`
       const focus = await evaluate(tabId, expression)
-      if (!focus?.ok) throw new Error(`No element matches selector: ${params.selector}`)
+      if (!focus?.ok) {
+        throw new Error(params.ref ? `No element matches ref: ${params.ref}` : `No element matches selector: ${params.selector}`)
+      }
       hudPoint = focus
     } else if (typeof params.x === 'number' && typeof params.y === 'number') {
       const point = await resolvePoint(tabId, params)

@@ -26,7 +26,7 @@ bash ~/.dsh/plugins/dsh-browser-stream/install.sh
 
 ## 工具
 
-`browser_stream_status`、`browser_stream_start`、`browser_stream_stop`、`browser_observe`、`browser_wait_for_change`、`browser_act_and_observe`、`browser_run_actions`、`browser_click`、`browser_type`、`browser_key`、`browser_scroll`、`browser_snapshot`、`browser_navigate`。
+`browser_stream_status`、`browser_stream_start`、`browser_stream_stop`、`browser_observe`、`browser_wait_for_change`、`browser_act_and_observe`、`browser_run_actions`、`browser_state`、`browser_trace`、`browser_click`、`browser_type`、`browser_key`、`browser_scroll`、`browser_snapshot`、`browser_navigate`。
 
 ## 典型用法
 

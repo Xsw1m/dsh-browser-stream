@@ -68,6 +68,27 @@ ws.onmessage = (event) => {
       ok: true,
       result: { stopped: true, tabId: 42, closedTab: Boolean(msg.params.closeTab) },
     }))
+  } else if (msg.method === 'state') {
+    ws.send(JSON.stringify({
+      type: 'response',
+      id: msg.id,
+      ok: true,
+      result: {
+        tabId: 42,
+        url: 'https://example.test',
+        title: 'Test page',
+        elements: [{ ref: 'e0', tag: 'button', text: 'Go', selector: '#go', visible: true, rect: { x: 0, y: 0, width: 10, height: 10 }, center: { x: 5, y: 5 } }],
+        total: 1,
+        truncated: false,
+      },
+    }))
+  } else if (msg.method === 'check') {
+    ws.send(JSON.stringify({
+      type: 'response',
+      id: msg.id,
+      ok: true,
+      result: { tabId: 42, url: 'https://example.test', title: 'Test page', hasSelector: true, hasText: true, urlMatches: true },
+    }))
   } else {
     ws.send(JSON.stringify({
       type: 'response',
@@ -150,6 +171,21 @@ const batch = await tools.get('browser_run_actions').execute({
 assert.equal(batch.completed, true)
 assert.equal(batch.steps.length, 2)
 assert.ok(batch.steps.every((step) => step.ok))
+
+const state = await tools.get('browser_state').execute({ include_text: false }, {})
+assert.equal(state.elements.length, 1)
+assert.equal(state.elements[0].ref, 'e0')
+
+const expected = await tools.get('browser_run_actions').execute({
+  actions: [
+    { action: 'click', params: { ref: 'e0' }, expect: { selector: '#ok' } },
+  ],
+}, {})
+assert.equal(expected.completed, true)
+assert.equal(expected.steps[0].expectation.ok, true)
+
+const trace = await tools.get('browser_trace').execute({ limit: 20 }, {})
+assert.ok(trace.total > 0)
 
 const stopped = await tools.get('browser_stream_stop').execute({ close_tab: true }, {})
 assert.equal(stopped.stopped, true)

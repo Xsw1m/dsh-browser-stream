@@ -131,6 +131,26 @@ await tools.get('browser_scroll').execute({ delta_y: 300 }, {})
 await tools.get('browser_snapshot').execute({}, {})
 await tools.get('browser_navigate').execute({ url: 'https://example.test/next' }, {})
 
+const actObserved = await tools.get('browser_act_and_observe').execute({
+  action: 'click',
+  params: { selector: '#go' },
+  timeout_ms: 150,
+  include_image: true,
+}, {})
+assert.equal(actObserved.actionResult.method, 'click')
+assert.equal(actObserved.timedOut, true)
+assert.equal(actObserved.image.attachmentId, 'attachment-1')
+
+const batch = await tools.get('browser_run_actions').execute({
+  actions: [
+    { action: 'key', params: { key: 'Enter' }, wait_for_change: false },
+    { action: 'scroll', params: { delta_y: 120 }, wait_for_change: false, wait_ms: 1 },
+  ],
+}, {})
+assert.equal(batch.completed, true)
+assert.equal(batch.steps.length, 2)
+assert.ok(batch.steps.every((step) => step.ok))
+
 const stopped = await tools.get('browser_stream_stop').execute({ close_tab: true }, {})
 assert.equal(stopped.stopped, true)
 assert.equal(stopped.closedTab, true)

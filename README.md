@@ -26,7 +26,7 @@ Then load the Chrome extension once:
 
 ## Tools
 
-`browser_stream_status`, `browser_stream_start`, `browser_stream_stop`, `browser_observe`, `browser_wait_for_change`, `browser_click`, `browser_type`, `browser_key`, `browser_scroll`, `browser_snapshot`, `browser_navigate`.
+`browser_stream_status`, `browser_stream_start`, `browser_stream_stop`, `browser_observe`, `browser_wait_for_change`, `browser_act_and_observe`, `browser_run_actions`, `browser_click`, `browser_type`, `browser_key`, `browser_scroll`, `browser_snapshot`, `browser_navigate`.
 
 ## Typical use
 

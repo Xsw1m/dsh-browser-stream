@@ -690,6 +690,102 @@ export function apply(ctx, rawConfig = {}) {
     return value
   }
 
+  function actionRequest(action, raw = {}) {
+    const frameWidth = state.frame?.width
+    const frameHeight = state.frame?.height
+    const pick = (a, b) => (raw[a] !== undefined ? raw[a] : raw[b])
+    switch (action) {
+      case 'click': {
+        const selector = raw.selector
+        const text = raw.text
+        const x = raw.x
+        const y = raw.y
+        if (!selector && !text && (typeof x !== 'number' || typeof y !== 'number')) {
+          throw new Error('click requires selector, text, or both x and y')
+        }
+        return {
+          method: 'click',
+          params: {
+            selector,
+            text,
+            x,
+            y,
+            imageWidth: frameWidth,
+            imageHeight: frameHeight,
+            button: raw.button || 'left',
+            clickCount: pick('click_count', 'clickCount') ?? 1,
+          },
+        }
+      }
+      case 'type': {
+        if (typeof raw.text !== 'string') throw new Error('type requires text')
+        return {
+          method: 'type',
+          params: {
+            text: raw.text,
+            selector: raw.selector,
+            x: raw.x,
+            y: raw.y,
+            imageWidth: frameWidth,
+            imageHeight: frameHeight,
+            clear: Boolean(raw.clear),
+          },
+        }
+      }
+      case 'key': {
+        if (typeof raw.key !== 'string' || raw.key.length === 0) throw new Error('key requires key')
+        return {
+          method: 'key',
+          params: {
+            key: raw.key,
+            modifiers: Array.isArray(raw.modifiers) ? raw.modifiers : [],
+          },
+        }
+      }
+      case 'scroll':
+        return {
+          method: 'scroll',
+          params: {
+            deltaX: Number(pick('delta_x', 'deltaX') ?? 0),
+            deltaY: Number(pick('delta_y', 'deltaY') ?? 0),
+            x: raw.x,
+            y: raw.y,
+            imageWidth: frameWidth,
+            imageHeight: frameHeight,
+          },
+        }
+      case 'navigate': {
+        if (typeof raw.url !== 'string' || raw.url.length === 0) throw new Error('navigate requires url')
+        return { method: 'navigate', params: { url: raw.url } }
+      }
+      default:
+        throw new Error(`Unsupported action: ${action}`)
+    }
+  }
+
+  async function runAction(action, raw = {}) {
+    const spec = actionRequest(action, raw)
+    return requestExtension(spec.method, spec.params, { timeoutMs: 15000 })
+  }
+
+  async function waitAfterAction({ beforeSeq, waitForChangeFlag = true, timeoutMs = 3000, waitMs = 0, signal } = {}) {
+    if (waitForChangeFlag) {
+      return waitForChange({
+        afterSeq: beforeSeq,
+        timeoutMs: Math.max(1, Math.min(Number(timeoutMs) || 3000, 60000)),
+        signal,
+      })
+    }
+    if (Number(waitMs) > 0) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(Number(waitMs), 30000)))
+    }
+    return {
+      changed: false,
+      timedOut: false,
+      frame: frameSummary(),
+    }
+  }
+
   function toolStatus() {
     return {
       extensionConnected: state.connected,
@@ -800,6 +896,135 @@ export function apply(ctx, rawConfig = {}) {
         frame: result.frame,
         tabId: state.tabId,
         streamActive: state.streamActive,
+      }
+      if (args.include_image && state.frame) {
+        value.image = await saveFrameAttachment(state.frame)
+      }
+      return value
+    },
+  }))
+
+  registerTool(makeTool({
+    name: 'browser_act_and_observe',
+    description: 'Execute one browser action, wait for the page to produce a newer frame, and return the next frame image in one call. Combines action + wait_for_change + observe.',
+    parameters: {
+      properties: {
+        action: { type: 'string', enum: ['click', 'type', 'key', 'scroll', 'navigate'], description: 'Action to execute.' },
+        params: { type: 'object', additionalProperties: true, description: 'Action parameters: selector/text/x/y/button/click_count for click; text/selector/x/y/clear for type; key/modifiers for key; delta_x/delta_y/x/y for scroll; url for navigate.' },
+        timeout_ms: { type: 'integer', description: 'Maximum wait for the next frame after the action, default 3000, max 60000.' },
+        wait_for_change: { type: 'boolean', description: 'Wait for a newer frame; set false to only execute the action (default true).' },
+        wait_ms: { type: 'integer', description: 'Optional fixed delay when wait_for_change is false.' },
+        include_image: { type: 'boolean', description: 'Include the next frame image in the result; default true.' },
+      },
+      required: ['action'],
+    },
+    render: renderWithOptionalImage,
+    execute: async (args, exec) => {
+      if (!args.action) throw new Error('browser_act_and_observe requires action')
+      const beforeSeq = state.frame?.seq ?? 0
+      const actionResult = await runAction(args.action, args.params || {})
+      const waited = await waitAfterAction({
+        beforeSeq,
+        waitForChangeFlag: args.wait_for_change !== false,
+        timeoutMs: args.timeout_ms ?? 3000,
+        waitMs: args.wait_ms ?? 0,
+        signal: exec?.signal,
+      })
+      const value = {
+        action: args.action,
+        actionResult,
+        changed: Boolean(waited.changed),
+        timedOut: Boolean(waited.timedOut),
+        disconnected: Boolean(waited.disconnected),
+        frame: waited.frame ?? frameSummary(),
+        tabId: state.tabId,
+        streamActive: state.streamActive,
+      }
+      if (args.include_image !== false && state.frame) {
+        value.image = await saveFrameAttachment(state.frame)
+      }
+      return value
+    },
+  }))
+
+  registerTool(makeTool({
+    name: 'browser_run_actions',
+    description: 'Execute a sequence of browser actions locally without a model round trip between steps. Each step can wait for a newer frame before the next action; the result records every step and optional final frame image.',
+    parameters: {
+      properties: {
+        actions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: true,
+            properties: {
+              action: { type: 'string', enum: ['click', 'type', 'key', 'scroll', 'navigate'] },
+              params: { type: 'object', additionalProperties: true },
+              wait_for_change: { type: 'boolean', description: 'Wait for a new frame after this step; default true.' },
+              timeout_ms: { type: 'integer', description: 'Per-step wait timeout; defaults to default_timeout_ms.' },
+              wait_ms: { type: 'integer', description: 'Optional fixed delay when wait_for_change is false.' },
+            },
+          },
+          description: 'Ordered action steps. Each item contains action + params and optional wait settings.',
+        },
+        stop_on_error: { type: 'boolean', description: 'Stop at the first failed step; default true.' },
+        default_timeout_ms: { type: 'integer', description: 'Default per-step frame-wait timeout, default 3000.' },
+        include_image: { type: 'boolean', description: 'Include the final frame image in the result; default false.' },
+      },
+      required: ['actions'],
+    },
+    render: renderWithOptionalImage,
+    execute: async (args, exec) => {
+      if (!Array.isArray(args.actions) || args.actions.length === 0) {
+        throw new Error('browser_run_actions requires a non-empty actions array')
+      }
+      const stopOnError = args.stop_on_error !== false
+      const defaultTimeout = Number(args.default_timeout_ms) || 3000
+      const steps = []
+      let failedIndex = null
+      for (let i = 0; i < args.actions.length; i += 1) {
+        const step = args.actions[i] || {}
+        const action = typeof step.action === 'string' ? step.action : ''
+        const params = step.params && typeof step.params === 'object' ? step.params : {}
+        const beforeSeq = state.frame?.seq ?? 0
+        try {
+          const result = await runAction(action, params)
+          const waited = await waitAfterAction({
+            beforeSeq,
+            waitForChangeFlag: step.wait_for_change !== false,
+            timeoutMs: step.timeout_ms ?? defaultTimeout,
+            waitMs: step.wait_ms ?? 0,
+            signal: exec?.signal,
+          })
+          steps.push({
+            index: i,
+            action,
+            ok: true,
+            result,
+            changed: Boolean(waited.changed),
+            timedOut: Boolean(waited.timedOut),
+            frame: waited.frame ?? frameSummary(),
+          })
+        } catch (error) {
+          steps.push({
+            index: i,
+            action,
+            ok: false,
+            error: error?.message || String(error),
+            frame: frameSummary(),
+          })
+          failedIndex = i
+          if (stopOnError) break
+        }
+      }
+      const value = {
+        completed: failedIndex === null,
+        executed: steps.length,
+        failedIndex,
+        steps,
+        tabId: state.tabId,
+        streamActive: state.streamActive,
+        finalFrame: frameSummary(),
       }
       if (args.include_image && state.frame) {
         value.image = await saveFrameAttachment(state.frame)

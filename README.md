@@ -43,6 +43,7 @@ browser_stream_stop { "close_tab": true }
 - The WebSocket URL is fixed at `ws://127.0.0.1:17893/ws`.
 - The token authenticates the loopback connection; it is gitignored and stored in `.bridge-token`.
 - The plugin creates and uses only its own dedicated tab in the `DSH Stream` group.
+- The injected HUD shows the virtual cursor, target highlight, status pill, and a **Stop** button; it uses pointer-events-none except for the Stop button.
 - Chrome allows one debugger per tab; do not attach agy-chrome or another debugger to the stream tab.
 - The extension icon shows a green `ON` badge when connected, a red `!` on error, and `OFF` when disconnected.
 - No WebRTC or audio support in this version.

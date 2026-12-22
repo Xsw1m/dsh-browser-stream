@@ -177,6 +177,9 @@ async function connect() {
       stopHeartbeat()
       updateBadge()
       log('disconnected', lastError || '')
+      if (stream) {
+        stopStreamInternal(false).catch(() => {})
+      }
       scheduleReconnect()
     }
   }
@@ -224,6 +227,37 @@ async function getViewport(tabId) {
   } catch {
     throw new Error('Could not read page viewport')
   }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function ensureHud(tabId) {
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, { type: 'hud_ping' })
+    if (res?.ok) return true
+  } catch {}
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['hud.js'] })
+    return true
+  } catch (error) {
+    log('HUD injection skipped:', error?.message || error)
+    return false
+  }
+}
+
+async function hudAction(tabId, payload) {
+  try {
+    if (!(await ensureHud(tabId))) return
+    await chrome.tabs.sendMessage(tabId, { type: 'hud_action', ...payload })
+  } catch {}
+}
+
+async function hudDestroy(tabId) {
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: 'hud_destroy' })
+  } catch {}
 }
 
 async function waitForTabComplete(tabId, timeoutMs = 10000) {
@@ -327,6 +361,16 @@ async function stopStreamInternal(closeTab = false) {
   try {
     await cdp(tabId, 'Page.stopScreencast')
   } catch {}
+  await hudDestroy(tabId)
+  try {
+    await cdp(tabId, 'Page.disable')
+  } catch {}
+  try {
+    await cdp(tabId, 'Runtime.disable')
+  } catch {}
+  try {
+    await cdp(tabId, 'DOM.disable')
+  } catch {}
   try {
     await chrome.debugger.detach({ tabId })
   } catch {}
@@ -384,6 +428,15 @@ async function startStream(params) {
       url: info.url || url,
       title: info.title || '',
     }
+    await ensureHud(tab.id)
+    const initialViewport = await getViewport(tab.id).catch(() => ({ width: 1280, height: 800 }))
+    await hudAction(tab.id, {
+      statusText: 'DSH 已接管当前标签页',
+      x: initialViewport.width / 2,
+      y: initialViewport.height / 2,
+      cursorTag: 'DSH',
+      instant: true,
+    })
     await cdp(tab.id, 'Page.startScreencast', {
       format: 'jpeg',
       quality: 60,
@@ -400,6 +453,9 @@ async function startStream(params) {
       stream: true,
     }
   } catch (error) {
+    if (tab) {
+      await hudDestroy(tab.id).catch(() => {})
+    }
     if (tab) {
       if (attached) {
         try {
@@ -425,6 +481,7 @@ function resolveSelectorPointExpression(selector) {
     return {
       x: r.left + r.width / 2,
       y: r.top + r.height / 2,
+      rect: { left: r.left, top: r.top, width: r.width, height: r.height },
       tag: el.tagName.toLowerCase(),
       text: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
     };
@@ -443,6 +500,7 @@ function resolveTextPointExpression(text) {
     return {
       x: r.left + r.width / 2,
       y: r.top + r.height / 2,
+      rect: { left: r.left, top: r.top, width: r.width, height: r.height },
       tag: pick.tagName.toLowerCase(),
       text: (pick.innerText || pick.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
     };
@@ -630,6 +688,7 @@ async function handleRequest(method, params) {
 
   if (method === 'navigate') {
     if (typeof params.url !== 'string' || !params.url) throw new Error('url is required')
+    await hudAction(tabId, { statusText: '打开页面' })
     await cdp(tabId, 'Page.navigate', { url: params.url })
     return { navigating: true, url: params.url, tabId }
   }
@@ -645,12 +704,21 @@ async function handleRequest(method, params) {
 
   if (method === 'click') {
     const point = await resolvePoint(tabId, params)
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    await hudAction(tabId, {
+      statusText: point.text ? `点击「${point.text}」` : '点击页面元素',
+      cursorTag: point.text || point.tag,
+      x: point.x,
+      y: point.y,
+      box: point.rect,
+      ripple: true,
+    })
+    await sleep(120)
     return { tabId, ...(await performClick(tabId, point, params)) }
   }
 
   if (method === 'type') {
     const text = typeof params.text === 'string' ? params.text : ''
+    let hudPoint = null
     if (params.selector) {
       const expression = `(() => {
         const el = document.querySelector(${JSON.stringify(params.selector)});
@@ -667,12 +735,30 @@ async function handleRequest(method, params) {
             selection.addRange(range);
           }
         }
-        return { ok: true, tag: el.tagName.toLowerCase() };
+        const r = el.getBoundingClientRect();
+        return {
+          ok: true,
+          tag: el.tagName.toLowerCase(),
+          text: (el.value || el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 60),
+          x: r.left + r.width / 2,
+          y: r.top + r.height / 2,
+          rect: { left: r.left, top: r.top, width: r.width, height: r.height }
+        };
       })()`
       const focus = await evaluate(tabId, expression)
       if (!focus?.ok) throw new Error(`No element matches selector: ${params.selector}`)
+      hudPoint = focus
     } else if (typeof params.x === 'number' && typeof params.y === 'number') {
       const point = await resolvePoint(tabId, params)
+      hudPoint = point
+      await hudAction(tabId, {
+        statusText: '输入文本',
+        cursorTag: text.slice(0, 24),
+        x: point.x,
+        y: point.y,
+        ripple: true,
+      })
+      await sleep(100)
       await performClick(tabId, point, { button: 'left', clickCount: 1 })
       if (params.clear) {
         await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 4 })
@@ -682,11 +768,24 @@ async function handleRequest(method, params) {
       await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 4 })
       await cdp(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 4 })
     }
+    if (hudPoint && !(typeof params.x === 'number' && typeof params.y === 'number')) {
+      await hudAction(tabId, {
+        statusText: '输入文本',
+        cursorTag: text.slice(0, 24),
+        x: hudPoint.x,
+        y: hudPoint.y,
+        box: hudPoint.rect,
+      })
+      await sleep(100)
+    } else if (!hudPoint) {
+      await hudAction(tabId, { statusText: '输入文本', cursorTag: text.slice(0, 24) })
+    }
     await cdp(tabId, 'Input.insertText', { text })
     return { tabId, typed: true, length: text.length }
   }
 
   if (method === 'key') {
+    await hudAction(tabId, { statusText: `按键 ${params.key}` })
     const def = keyDefinition(params.key)
     const modifiers = modifierMask(params.modifiers)
     const hasCommandModifier = (modifiers & (1 | 2 | 4)) !== 0
@@ -721,6 +820,12 @@ async function handleRequest(method, params) {
     }
     const deltaX = Number.isFinite(Number(params.deltaX)) ? Number(params.deltaX) : 0
     const deltaY = Number.isFinite(Number(params.deltaY)) ? Number(params.deltaY) : 0
+    await hudAction(tabId, {
+      statusText: '滚动页面',
+      cursorTag: `scroll ${deltaY}`,
+      x,
+      y,
+    })
     await cdp(tabId, 'Input.dispatchMouseEvent', {
       type: 'mouseWheel',
       x,
@@ -732,6 +837,7 @@ async function handleRequest(method, params) {
   }
 
   if (method === 'snapshot') {
+    await hudAction(tabId, { statusText: '读取页面结构' })
     return { tabId, ...(await snapshot(tabId)) }
   }
 
@@ -748,6 +854,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 chrome.debugger.onDetach.addListener((source, reason) => {
   attachedTabs.delete(source.tabId)
   if (stream && stream.tabId === source.tabId) {
+    hudDestroy(source.tabId).catch(() => {})
     clearStreamState()
     sendEvent('detached', { tabId: source.tabId, reason: reason || 'debugger detached' })
   }
@@ -778,8 +885,18 @@ chrome.runtime.onStartup.addListener(() => {
   loadSettings().finally(() => connect())
 })
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return false
+  if (msg.type === 'hud_stop_tab') {
+    const tabId = sender?.tab?.id
+    if (typeof tabId === 'number' && stream && stream.tabId === tabId) {
+      stopStreamInternal(false)
+        .then(() => sendEvent('stopped', { tabId, reason: 'user clicked Stop' }))
+        .catch(() => {})
+    }
+    sendResponse({ ok: true })
+    return false
+  }
   if (msg.type === 'get_status') {
     sendResponse({
       connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
@@ -828,5 +945,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return false
 })
 
+async function detachOrphans() {
+  try {
+    const targets = await chrome.debugger.getTargets()
+    for (const target of targets) {
+      if (!target.attached || typeof target.tabId !== 'number' || target.tabId < 0) continue
+      if (stream && stream.tabId === target.tabId) continue
+      await chrome.debugger.detach({ tabId: target.tabId }).catch(() => {})
+      hudDestroy(target.tabId).catch(() => {})
+    }
+  } catch {}
+}
+
 updateBadge()
+detachOrphans()
 loadSettings().finally(() => connect())

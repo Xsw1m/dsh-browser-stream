@@ -1,18 +1,20 @@
 {
   "manifest_version": 3,
   "name": "DSH Browser Stream",
-  "version": "0.4.0",
+  "version": "1.0.0",
   "description": "Companion extension for the DSH Browser Stream plugin: streams one dedicated tab over loopback WebSocket and executes CDP actions.",
   "permissions": [
     "debugger",
     "tabs",
     "tabGroups",
     "storage",
-    "alarms"
+    "alarms",
+    "scripting"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
-    "http://localhost/*"
+    "http://localhost/*",
+    "<all_urls>"
   ],
   "background": {
     "service_worker": "background.js"

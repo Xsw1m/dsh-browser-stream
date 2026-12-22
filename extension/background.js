@@ -1,9 +1,11 @@
 /* global chrome */
 
-const DEFAULT_WS_URL = 'ws://127.0.0.1:17893/ws'
 try {
   importScripts('config.local.js')
 } catch {}
+const DEFAULT_WS_URL = typeof self.DSH_BROWSER_STREAM_WS_URL === 'string' && self.DSH_BROWSER_STREAM_WS_URL
+  ? self.DSH_BROWSER_STREAM_WS_URL
+  : 'ws://127.0.0.1:17893/ws'
 const DEFAULT_TOKEN = typeof self.DSH_BROWSER_STREAM_TOKEN === 'string'
   ? self.DSH_BROWSER_STREAM_TOKEN
   : ''
@@ -91,7 +93,7 @@ async function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
   await loadSettings()
   if (!token) {
-    lastError = 'No bridge token configured. Run install.sh or paste the token from ~/.dsh/browser-stream-token in the extension popup.'
+    lastError = 'No bridge token configured. Run install.sh and paste the printed token into the extension popup.'
     log(lastError)
     scheduleReconnect()
     return

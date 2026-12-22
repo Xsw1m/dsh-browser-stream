@@ -11,24 +11,32 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const DEFAULT_HOST = '127.0.0.1'
 const DEFAULT_PORT = 17893
-const DEFAULT_TOKEN_FILE = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'browser-stream-token')
+const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
+const DSH_HOME_DIR = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+const PLUGIN_TOKEN_FILE = path.join(PLUGIN_DIR, '.bridge-token')
+const DSH_TOKEN_FILE = path.join(DSH_HOME_DIR, 'browser-stream-token')
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const MAX_WS_PAYLOAD = 64 * 1024 * 1024
 
 function resolveToken(rawConfig) {
   if (typeof rawConfig.token === 'string' && rawConfig.token.trim()) return rawConfig.token.trim()
-  const tokenFile = typeof rawConfig.tokenFile === 'string' && rawConfig.tokenFile.trim()
+  const explicitFile = typeof rawConfig.tokenFile === 'string' && rawConfig.tokenFile.trim()
     ? rawConfig.tokenFile.trim()
-    : DEFAULT_TOKEN_FILE
-  try {
-    const existing = fs.readFileSync(tokenFile, 'utf8').trim()
-    if (existing) return existing
-  } catch {}
+    : null
+  const candidates = explicitFile ? [explicitFile] : [PLUGIN_TOKEN_FILE, DSH_TOKEN_FILE]
+  for (const file of candidates) {
+    try {
+      const existing = fs.readFileSync(file, 'utf8').trim()
+      if (existing) return existing
+    } catch {}
+  }
   const generated = crypto.randomBytes(32).toString('hex')
+  const tokenFile = explicitFile || DSH_TOKEN_FILE
   try {
     fs.mkdirSync(path.dirname(tokenFile), { recursive: true, mode: 0o700 })
     fs.writeFileSync(tokenFile, `${generated}\n`, { mode: 0o600 })

@@ -15,21 +15,19 @@
       #status { padding: 6px 8px; background: #f3f4f6; border-radius: 4px; margin-bottom: 8px; white-space: pre-wrap; }
       .ok { color: #15803d; }
       .err { color: #b91c1c; }
+      .hint { margin: 6px 0; font-size: 11px; color: #6b7280; }
     </style>
   </head>
   <body>
     <h1>DSH Browser Stream</h1>
     <div id="status">Loading…</div>
     <div class="row">
-      <label for="wsUrl">WebSocket URL</label>
-      <input id="wsUrl" type="text" />
-    </div>
-    <div class="row">
       <label for="token">Token</label>
-      <input id="token" type="password" placeholder="token from ~/.dsh/browser-stream-token" />
+      <input id="token" type="password" placeholder="Paste token printed by install.sh" />
     </div>
+    <div class="hint">Fixed server: ws://127.0.0.1:17893/ws</div>
     <div class="row">
-      <button id="save">Save &amp; reconnect</button>
+      <button id="save">Connect</button>
       <button id="reconnect" class="secondary">Reconnect</button>
     </div>
     <script src="popup.js"></script>

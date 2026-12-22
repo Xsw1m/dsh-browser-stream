@@ -1,7 +1,6 @@
 /* global chrome */
 
 const statusEl = document.getElementById('status')
-const wsUrlEl = document.getElementById('wsUrl')
 const tokenEl = document.getElementById('token')
 
 function escapeHtml(value) {
@@ -15,11 +14,9 @@ function escapeHtml(value) {
 }
 
 async function refresh() {
-  const stored = await chrome.storage.local.get(['wsUrl', 'token'])
-  if (stored.wsUrl) wsUrlEl.value = stored.wsUrl
-  else wsUrlEl.placeholder = 'ws://127.0.0.1:17893/ws'
+  const stored = await chrome.storage.local.get(['token'])
   if (stored.token) tokenEl.value = stored.token
-  else tokenEl.placeholder = 'token from ~/.dsh/browser-stream-token'
+  else tokenEl.placeholder = 'Paste token printed by install.sh'
 
   chrome.runtime.sendMessage({ type: 'get_status' }, (status) => {
     if (chrome.runtime.lastError || !status) {
@@ -44,7 +41,6 @@ async function refresh() {
 document.getElementById('save').addEventListener('click', () => {
   chrome.runtime.sendMessage({
     type: 'save_settings',
-    wsUrl: wsUrlEl.value,
     token: tokenEl.value,
   }, () => {
     setTimeout(refresh, 300)
